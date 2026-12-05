@@ -69,13 +69,13 @@ _RE_META_CONTENT = re.compile(r'(content\s*=\s*[\'"])(.*?)([\'"])', re.IGNORECAS
 # 用于重命名顺序统计的媒体标签（兼容 svg:image / xhtml:img 等 XML 命名空间前缀）
 _RE_MEDIA_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?(?:img|image|source)(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
 # 用于引用重写的所有可能指向图片资源的标签（含 <a href="..."> 图片超链接、<video poster="...">、<object data="...">、<link href="..."> 及命名空间前缀）
-_RE_REF_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?(?:img|image|source|a|video|object|link)(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
+_RE_REF_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?(?:img|image|feimage|source|a|video|object|link|embed|input)(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
 _RE_ATTR_IMG_REF = re.compile(
-    r'((?<=\s)(?:src|xlink:href|href|poster|data)\s*=\s*)([\'"])(.*?)(\2)',
+    r'((?<=[\s"\'])(?:src|(?:[a-zA-Z0-9_-]+:)?href|poster|data)\s*=\s*)([\'"])(.*?)(\2)',
     re.IGNORECASE | re.DOTALL
 )
 _RE_ATTR_SRCSET = re.compile(
-    r'((?<=\s)srcset\s*=\s*)(?:([\'"])(.*?)(\2)|([^\s>]+))',
+    r'((?<=[\s"\'])srcset\s*=\s*)(?:([\'"])(.*?)(\2)|([^\s>]+))',
     re.IGNORECASE | re.DOTALL
 )
 _RE_CSS_URL = re.compile(r'(\burl\s*\(\s*)(?:([\'"])(.*?)(\2\s*\))|()([^)\'"]*?)(\s*\)))', re.IGNORECASE | re.DOTALL)
@@ -164,6 +164,14 @@ def get_image_mime(filename_or_ext):
     return _MIME_MAP.get(ext, 'image/jpeg')
 
 
+def normalize_image_mime(mime_str):
+    """归一化图片 MIME（兼容非标准 image/jpg 等写法）"""
+    m = (mime_str or '').strip().lower()
+    if m == 'image/jpg':
+        return 'image/jpeg'
+    return m
+
+
 def split_url_suffix(url_str):
     """拆分 URL 路径与 Query / Hash 后缀"""
     q_idx = url_str.find('?')
@@ -245,12 +253,11 @@ def parse_srcset_candidates(srcset_val):
 
 
 def canonical_epub_path(href):
-    """统一 EPUB 容器路径归一化，清理首部斜杠与冗余相对段（保留合法上级相对段以兼容非标准 OPF 目录）"""
+    """统一 EPUB 容器路径归一化，清理首部斜杠与冗余相对段（保留合法上级相对段及文件名中的 #/? 字符）"""
     if not href:
         return ""
     unescaped = html.unescape(href)
-    clean, _ = split_url_suffix(unescaped)
-    unquoted = unquote(clean).replace('\\', '/').strip()
+    unquoted = unquote(unescaped).replace('\\', '/').strip()
     norm = posixpath.normpath(unquoted).lstrip('/')
     return "" if norm == '.' else norm
 
@@ -512,7 +519,11 @@ def encode_single_image(img_info, opts, raw_data):
         if orig_w * orig_h > MAX_PIXELS:
             raise ValueError(f"原始图片尺寸超出安全上限 ({orig_w}×{orig_h} > {MAX_PIXELS} 像素)")
 
+        orig_fmt = (img.format or img_info['format']).upper()
+        if orig_fmt == 'JPG':
+            orig_fmt = 'JPEG'
         was_cmyk = (img.mode == 'CMYK')
+        was_gray_mode = (img.mode in ('L', 'LA', '1') or img.mode in _HIGH_BIT_GRAY_MODES)
         orig_icc = None if was_cmyk else img.info.get('icc_profile')
 
         img = ImageOps.exif_transpose(img)
@@ -666,8 +677,7 @@ def encode_single_image(img_info, opts, raw_data):
             lvl = opts['conv_lossless_level'] if is_conv_lossless else opts['lossless_level']
             if target_fmt == 'JPEG':
                 save_kwargs['optimize'] = True
-                save_kwargs['quality'] = 95
-                save_kwargs['subsampling'] = 0
+                save_kwargs['quality'] = 90 if orig_fmt == 'JPEG' else 95
             elif target_fmt == 'PNG':
                 lvl_clamped = max(0, min(9, lvl))
                 save_kwargs['compress_level'] = lvl_clamped
@@ -677,10 +687,9 @@ def encode_single_image(img_info, opts, raw_data):
                 save_kwargs['lossless'] = True
                 save_kwargs['method'] = max(0, min(6, lvl))
 
-        # 未显式指定质量/无损参数时（如仅去元数据、仅旋转或仅缩放），使用高质量默认参数避免画质劣化或体积膨胀
+        # 未显式指定质量/无损参数时（如仅去元数据、仅旋转或仅缩放），避免强制 4:4:4 + Q95 导致普通 JPEG 体积暴涨
         if target_fmt == 'JPEG' and 'quality' not in save_kwargs:
-            save_kwargs['quality'] = 95
-            save_kwargs['subsampling'] = 0
+            save_kwargs['quality'] = 90 if orig_fmt == 'JPEG' else 95
             save_kwargs['optimize'] = True
         elif target_fmt == 'WEBP' and 'quality' not in save_kwargs and not save_kwargs.get('lossless'):
             save_kwargs['quality'] = 95
@@ -688,10 +697,17 @@ def encode_single_image(img_info, opts, raw_data):
             save_kwargs['optimize'] = True
 
         # 未勾选去元数据时，显式保留 EXIF（已校正方向）与 ICC Profile，防止 Pillow 默认丢弃导致广色域偏色
+        # 若色彩空间发生灰度↔彩色/调色板切换（如彩色降灰度，或灰度图经 8 位量化转为 RGB 调色板），则不可回写旧 ICC
+        is_gray_now = (img.mode in ('L', 'LA', '1') or img.mode in _HIGH_BIT_GRAY_MODES)
+        icc_mode_compatible = (not converted_to_gray) and (was_gray_mode == is_gray_now)
+        if not icc_mode_compatible:
+            img.info.pop('icc_profile', None)
+            if target_fmt in ('JPEG', 'WEBP'):
+                save_kwargs['icc_profile'] = None
         if not opts.get('strip_meta'):
             if preserved_exif and target_fmt in ('JPEG', 'WEBP', 'PNG', 'TIFF'):
                 save_kwargs['exif'] = preserved_exif
-            if orig_icc and not converted_to_gray and target_fmt in ('JPEG', 'WEBP', 'PNG', 'TIFF'):
+            if orig_icc and icc_mode_compatible and target_fmt in ('JPEG', 'WEBP', 'PNG', 'TIFF'):
                 save_kwargs['icc_profile'] = orig_icc
 
         out_io = BytesIO()
@@ -750,6 +766,8 @@ class CompressApp:
 
         self._existing_ids = set()
         self._existing_bookpaths = set()
+        self._session_deleted_ids = set()
+        self._session_deleted_bookpaths = set()
         self._cached_html_contents = None
         self._size_sort_order = None  # None | 'desc' | 'asc'
 
@@ -1932,59 +1950,116 @@ class CompressApp:
                 center_y = max(0, self.root.winfo_y() + (self.root.winfo_height() - win.winfo_height()) // 2)
                 win.geometry(f"+{center_x}+{center_y}")
 
+            compare_state = {'busy': False, 'closed': False, 'poll_job': None}
+            cmp_q = queue.Queue()
+
+            def _close_preview(event=None):
+                compare_state['closed'] = True
+                if compare_state['poll_job'] is not None:
+                    try:
+                        win.after_cancel(compare_state['poll_job'])
+                    except Exception:
+                        pass
+                    compare_state['poll_job'] = None
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+            def _poll_compare():
+                compare_state['poll_job'] = None
+                if compare_state['closed'] or not win.winfo_exists():
+                    return
+                try:
+                    ok, payload = cmp_q.get_nowait()
+                except queue.Empty:
+                    compare_state['poll_job'] = win.after(40, _poll_compare)
+                    return
+
+                compare_state['busy'] = False
+                btn_compare.config(state=tk.NORMAL, text="⚡ 按当前参数试压对比")
+
+                if not ok:
+                    lbl_cmp_stat.config(text="")
+                    messagebox.showerror("试压预览失败", f"试压计算异常: {payload}", parent=win)
+                    return
+
+                cmp_img, new_bytes, target_fmt, status = payload
+                if cmp_img is None:
+                    right_box.pack_forget()
+                    if status == 'kept_original':
+                        lbl_cmp_stat.config(text="防体积膨胀保护已触发：压缩后未变小，将保留原图。")
+                    elif status == 'skipped_animated':
+                        lbl_cmp_stat.config(text="检测到动图，将自动跳过以保留动画帧。")
+                    else:
+                        lbl_cmp_stat.config(text="当前右侧参数未触发重编码（请先展开所需功能栏）。")
+                    _center_win()
+                    return
+
+                cmp_w, cmp_h = cmp_img.size
+                diff = orig_bytes - new_bytes
+                pct = (diff / float(orig_bytes) * 100.0) if orig_bytes > 0 else 0.0
+
+                p_left = _fit_photo(base_img, 480, 480)
+                img_lbl_orig.config(image=p_left)
+                img_lbl_orig.image = p_left
+
+                p_right = _fit_photo(cmp_img, 480, 480)
+                img_lbl_cmp.config(image=p_right)
+                img_lbl_cmp.image = p_right
+
+                lbl_left_title.config(text=f"原图 ({orig_w}×{orig_h} · {format_bytes(orig_bytes)})")
+                lbl_right_title.config(text=f"压缩后 {target_fmt} ({cmp_w}×{cmp_h} · {format_bytes(new_bytes)})")
+                if not right_box.winfo_ismapped():
+                    right_box.pack(side=tk.LEFT, padx=8, anchor=tk.N)
+
+                if diff >= 0:
+                    lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   节省 {format_bytes(diff)} (-{pct:.1f}%)")
+                else:
+                    lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   增加 {format_bytes(-diff)} (+{-pct:.1f}%)")
+                _center_win()
+
             def _run_compare():
+                if compare_state['busy'] or compare_state['closed']:
+                    return
                 try:
                     opts = self._collect_current_opts()
-                    new_data, target_fmt, status = encode_single_image(img_info, opts, raw_data)
-                    if new_data is None:
-                        right_box.pack_forget()
-                        if status == 'kept_original':
-                            lbl_cmp_stat.config(text="防体积膨胀保护已触发：压缩后未变小，将保留原图。")
-                        elif status == 'skipped_animated':
-                            lbl_cmp_stat.config(text="检测到动图，将自动跳过以保留动画帧。")
-                        else:
-                            lbl_cmp_stat.config(text="当前右侧参数未触发重编码（请先展开所需功能栏）。")
-                        _center_win()
-                        return
+                except Exception as opt_err:
+                    messagebox.showerror("试压预览失败", f"读取参数异常: {opt_err}", parent=win)
+                    return
 
-                    with Image.open(BytesIO(new_data)) as cmp_raw:
-                        cmp_img = convert_cmyk_to_rgb(cmp_raw.copy())
-                        if cmp_img.mode in _HIGH_BIT_GRAY_MODES:
-                            cmp_img = _downscale_high_bit_gray_to_l(cmp_img)
-                        elif cmp_img.mode == 'F':
-                            cmp_img = cmp_img.convert('L')
+                img_info_snap = dict(img_info)
+                compare_state['busy'] = True
+                btn_compare.config(state=tk.DISABLED, text="⏳ 试压计算中...")
+                lbl_cmp_stat.config(text="正在按当前参数试压计算，请稍候...")
 
-                    cmp_w, cmp_h = cmp_img.size
-                    new_bytes = len(new_data)
-                    diff = orig_bytes - new_bytes
-                    pct = (diff / float(orig_bytes) * 100.0) if orig_bytes > 0 else 0.0
+                def _worker():
+                    try:
+                        new_data, target_fmt, status = encode_single_image(img_info_snap, opts, raw_data)
+                        if new_data is None:
+                            cmp_q.put((True, (None, 0, target_fmt, status)))
+                            return
+                        with Image.open(BytesIO(new_data)) as cmp_raw:
+                            cmp_img = convert_cmyk_to_rgb(cmp_raw.copy())
+                            if cmp_img.mode in _HIGH_BIT_GRAY_MODES:
+                                cmp_img = _downscale_high_bit_gray_to_l(cmp_img)
+                            elif cmp_img.mode == 'F':
+                                cmp_img = cmp_img.convert('L')
+                            cmp_img.load()
+                        cmp_q.put((True, (cmp_img, len(new_data), target_fmt, status)))
+                    except Exception as cmp_err:
+                        cmp_q.put((False, cmp_err))
 
-                    p_left = _fit_photo(base_img, 480, 480)
-                    img_lbl_orig.config(image=p_left)
-                    img_lbl_orig.image = p_left
-
-                    p_right = _fit_photo(cmp_img, 480, 480)
-                    img_lbl_cmp.config(image=p_right)
-                    img_lbl_cmp.image = p_right
-
-                    lbl_left_title.config(text=f"原图 ({orig_w}×{orig_h} · {format_bytes(orig_bytes)})")
-                    lbl_right_title.config(text=f"压缩后 {target_fmt} ({cmp_w}×{cmp_h} · {format_bytes(new_bytes)})")
-                    if not right_box.winfo_ismapped():
-                        right_box.pack(side=tk.LEFT, padx=8, anchor=tk.N)
-
-                    if diff >= 0:
-                        lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   节省 {format_bytes(diff)} (-{pct:.1f}%)")
-                    else:
-                        lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   增加 {format_bytes(-diff)} (+{-pct:.1f}%)")
-                    _center_win()
-                except Exception as cmp_err:
-                    messagebox.showerror("试压预览失败", f"试压计算异常: {cmp_err}", parent=win)
+                threading.Thread(target=_worker, daemon=True).start()
+                compare_state['poll_job'] = win.after(40, _poll_compare)
 
             btn_bar = ttk.Frame(main_f)
             btn_bar.pack()
-            ttk.Button(btn_bar, text="⚡ 按当前参数试压对比", command=_run_compare, style="Accent.TButton").pack(side=tk.LEFT, padx=(0, 10))
-            ttk.Button(btn_bar, text="关 闭", command=win.destroy, width=10).pack(side=tk.LEFT)
-            win.bind('<Escape>', lambda e: win.destroy())
+            btn_compare = ttk.Button(btn_bar, text="⚡ 按当前参数试压对比", command=_run_compare, style="Accent.TButton")
+            btn_compare.pack(side=tk.LEFT, padx=(0, 10))
+            ttk.Button(btn_bar, text="关 闭", command=_close_preview, width=10).pack(side=tk.LEFT)
+            win.protocol("WM_DELETE_WINDOW", _close_preview)
+            win.bind('<Escape>', _close_preview)
 
             _center_win()
 
@@ -2063,7 +2138,13 @@ class CompressApp:
         if hasattr(self.bk, 'manifest_iter'):
             try:
                 for item_id, raw_href, item_mime in self.bk.manifest_iter():
-                    if item_id not in seen_ids and (item_mime == 'image/svg+xml' or raw_href.lower().endswith('.svg')):
+                    if item_id in seen_ids:
+                        continue
+                    lower_href = raw_href.lower()
+                    if (
+                        item_mime in ('image/svg+xml', 'application/xhtml+xml', 'text/html')
+                        or lower_href.endswith(('.svg', '.xhtml', '.html', '.htm'))
+                    ):
                         text_files.append((item_id, canonical_epub_path(raw_href)))
                         seen_ids.add(item_id)
             except Exception:
@@ -2084,8 +2165,20 @@ class CompressApp:
     def _compute_rename_stems(self, selected_imgs, cover_info, html_contents):
         cover_hrefs, cover_ids, cover_html_hrefs, cover_html_ids = cover_info
 
-        href_to_imgid = {canonical_epub_path(img['href']): img['id'] for img in self.images}
-        bookpath_to_imgid = {canonical_epub_path(img.get('bookpath', img['href'])): img['id'] for img in self.images}
+        rename_candidates = [
+            img for img in selected_imgs
+            if img['id'] not in cover_ids and canonical_epub_path(img['href']) not in cover_hrefs
+        ]
+        href_to_imgid = {canonical_epub_path(img['href']): img['id'] for img in rename_candidates}
+        bookpath_to_imgid = {canonical_epub_path(img.get('bookpath', img['href'])): img['id'] for img in rename_candidates}
+        href_to_imgid_lower = {}
+        for k, v in href_to_imgid.items():
+            kl = k.lower()
+            href_to_imgid_lower[kl] = None if kl in href_to_imgid_lower else v
+        bookpath_to_imgid_lower = {}
+        for k, v in bookpath_to_imgid.items():
+            kl = k.lower()
+            bookpath_to_imgid_lower[kl] = None if kl in bookpath_to_imgid_lower else v
         img_call_positions = {img['id']: [] for img in self.images}
         call_counter = 0
 
@@ -2126,9 +2219,19 @@ class CompressApp:
                         if not norm_path:
                             continue
                         if is_root_abs:
-                            matched_img_id = bookpath_to_imgid.get(norm_path) or href_to_imgid.get(norm_path)
+                            matched_img_id = (
+                                bookpath_to_imgid.get(norm_path)
+                                or href_to_imgid.get(norm_path)
+                                or bookpath_to_imgid_lower.get(norm_path.lower())
+                                or href_to_imgid_lower.get(norm_path.lower())
+                            )
                         else:
-                            matched_img_id = href_to_imgid.get(norm_path)
+                            matched_img_id = href_to_imgid.get(norm_path) or href_to_imgid_lower.get(norm_path.lower())
+                            if not matched_img_id and norm_path.startswith('../'):
+                                trimmed = norm_path
+                                while trimmed.startswith('../'):
+                                    trimmed = trimmed[3:]
+                                matched_img_id = href_to_imgid.get(trimmed) or href_to_imgid_lower.get(trimmed.lower())
                         if matched_img_id and matched_img_id in img_call_positions and matched_img_id not in cover_ids:
                             if matched_img_id not in matched_ids_in_tag:
                                 matched_ids_in_tag.append(matched_img_id)
@@ -2289,9 +2392,9 @@ class CompressApp:
             self.staged_bookpath_map = {}
             self._rename_stems = {}
 
-            # 单次遍历收集全书已有 Manifest ID 与 Bookpath
-            self._existing_ids = set()
-            self._existing_bookpaths = set()
+            # 单次遍历收集全书已有 Manifest ID 与 Bookpath（并合入本会话历史已删除集合，防跨批次冲突）
+            self._existing_ids = set(self._session_deleted_ids)
+            self._existing_bookpaths = set(self._session_deleted_bookpaths)
             has_bookpath = hasattr(self.bk, 'id_to_bookpath')
             try:
                 for item_id, raw_href, _ in self.bk.manifest_iter():
@@ -2499,6 +2602,14 @@ class CompressApp:
                         old_props = self.bk.id_to_properties(img_id) if has_id_props else None
                         old_fallback = self.bk.id_to_fallback(img_id) if hasattr(self.bk, 'id_to_fallback') else None
                         old_overlay = self.bk.id_to_overlay(img_id) if hasattr(self.bk, 'id_to_overlay') else None
+                        old_mime = None
+                        if hasattr(self.bk, 'id_to_mime'):
+                            try:
+                                old_mime = self.bk.id_to_mime(img_id)
+                            except Exception:
+                                pass
+                        if not old_mime:
+                            old_mime = get_image_mime(old_basename)
 
                         self.staged_renames.append({
                             'id': img_id,
@@ -2506,6 +2617,7 @@ class CompressApp:
                             'old_bookpath': old_bookpath,
                             'old_href_dir': old_href_dir,
                             'old_bookpath_dir': old_bookpath_dir,
+                            'old_mime': old_mime,
                             'name_part': name_part,
                             'new_ext': new_ext,
                             'candidate_basename': candidate_basename,
@@ -2628,15 +2740,28 @@ class CompressApp:
             )
 
     def _resolve_staged_renames(self):
-        """预释放所有待改名图片的旧 ID 与旧路径后再统一消解冲突，彻底消除循环/互换重命名误加 _1 后缀"""
+        """安全消解改名冲突：禁止复用旧 ID 与历史已删路径，校验 MIME 兼容性及旧版 addfile 重名风险"""
         self.staged_add_delete = []
         self.staged_id_map = {}
         self.staged_href_map = {}
         self.staged_bookpath_map = {}
 
+        has_addbookpath = hasattr(self.bk, 'addbookpath')
+        vacating_bp_to_mime = {}
         for item in self.staged_renames:
-            self._existing_ids.discard(item['id'])
-            self._existing_bookpaths.discard(item['old_bookpath'].lower())
+            old_bp_low = item['old_bookpath'].lower()
+            vacating_bp_to_mime[old_bp_low] = normalize_image_mime(
+                item.get('old_mime') or get_image_mime(item['old_bookpath'])
+            )
+            # 永不释放旧 ID（避免同 ID 先删后增）；仅对非本会话历史删除的旧路径预释放占位
+            if old_bp_low not in self._session_deleted_bookpaths:
+                self._existing_bookpaths.discard(old_bp_low)
+
+        # 旧版 Sigil 回退 addfile 时会统一写入默认目录，需按 basename 全局去重防跨子目录互相覆盖
+        existing_basenames = set()
+        if not has_addbookpath:
+            for bp_low in self._existing_bookpaths:
+                existing_basenames.add(posixpath.basename(bp_low))
 
         for item in self.staged_renames:
             name_part = item['name_part']
@@ -2656,13 +2781,28 @@ class CompressApp:
             new_basename = item['candidate_basename']
             new_bookpath = item['candidate_bookpath']
             new_href = item['candidate_href']
+            target_mime = normalize_image_mime(get_image_mime(new_basename))
             href_counter = 1
-            while new_bookpath.lower() in self._existing_bookpaths:
+
+            def _is_path_blocked(bp_low, base_low):
+                if bp_low in self._existing_bookpaths or bp_low in self._session_deleted_bookpaths:
+                    return True
+                # 若命中待释放旧路径但 MIME 不兼容，禁止复用（否则会退化为同路径先删后增导致丢图）
+                if bp_low in vacating_bp_to_mime and vacating_bp_to_mime[bp_low] != target_mime:
+                    return True
+                if not has_addbookpath and base_low in existing_basenames:
+                    return True
+                return False
+
+            while _is_path_blocked(new_bookpath.lower(), new_basename.lower()):
                 new_basename = f"{name_part}_{href_counter}.{new_ext}" if new_ext else f"{name_part}_{href_counter}"
                 new_bookpath = canonical_epub_path(posixpath.join(old_bookpath_dir, new_basename)) if old_bookpath_dir else new_basename
                 new_href = canonical_epub_path(posixpath.join(old_href_dir, new_basename)) if old_href_dir else new_basename
                 href_counter += 1
+
             self._existing_bookpaths.add(new_bookpath.lower())
+            if not has_addbookpath:
+                existing_basenames.add(new_basename.lower())
 
             self.staged_id_map[item['id']] = new_id
             self.staged_href_map[item['old_href']] = new_href
@@ -2671,6 +2811,7 @@ class CompressApp:
                 'id': item['id'],
                 'old_href': item['old_href'],
                 'old_bookpath': item['old_bookpath'],
+                'old_mime': item.get('old_mime'),
                 'new_id': new_id,
                 'new_basename': new_basename,
                 'new_bookpath': new_bookpath,
@@ -2685,8 +2826,8 @@ class CompressApp:
         """原子化统一提交本批次原地覆盖与改名/格式转换变更"""
         for item in self.staged_inplace:
             data = self._read_staged_bytes(item)
-            if data is None:
-                raise RuntimeError(f"未找到待覆盖图片 '{item['id']}' 的有效字节数据")
+            if not data:
+                raise RuntimeError(f"未找到待覆盖图片 '{item['id']}' 的有效非空字节数据")
             self.bk.writefile(item['id'], data)
             item['data'] = None
             self.has_modified = True
@@ -2702,20 +2843,105 @@ class CompressApp:
         for item in self.staged_add_delete:
             if item['temp_path'] is None and item['data'] is None:
                 orig_bytes = self.bk.readfile(item['id'])
-                if orig_bytes is None:
-                    raise RuntimeError(f"未找到待重命名图片 '{item['id']}' 的原始数据")
+                if not orig_bytes:
+                    raise RuntimeError(f"未找到待重命名图片 '{item['id']}' 的有效非空原始数据")
                 tmp_path = self._write_temp_bytes(orig_bytes, prefix="orig_")
                 if tmp_path is not None:
                     item['temp_path'] = tmp_path
                 else:
                     item['data'] = orig_bytes
 
-        # 2. 批量删除旧文件（释放 ID 与路径占位，避免循环重命名冲突）
-        self.has_modified = True
-        for item in self.staged_add_delete:
-            self.bk.deletefile(item['id'])
+        # 2. 分类处理：若目标路径与本批次待释放的旧路径相同（如原书已有 p001..p006），
+        #    必须复用该旧 manifest 条目并以 writefile 原地覆写，严禁在同一 Sigil 插件事务中对同一路径先 deletefile 再 addbookpath/addfile
+        #    （否则 Sigil PluginRunner 会将刚新增的同名文件误删，导致图片无法打开）。
+        old_bp_to_item = {item['old_bookpath'].lower(): item for item in self.staged_add_delete}
+        reuse_inplace_items = []
+        truly_new_items = []
+        reused_old_ids = set()
 
-        # 3. 逐个流式添加新文件，同时完整保留 EPUB 3 Manifest properties / fallback / overlay（兼容标准与非标准目录）
+        for item in self.staged_add_delete:
+            target_mime = normalize_image_mime(get_image_mime(item['new_basename']))
+            occupant = old_bp_to_item.get(item['new_bookpath'].lower())
+            occupant_mime = normalize_image_mime(
+                occupant.get('old_mime') or get_image_mime(occupant['old_bookpath'])
+            ) if occupant is not None else ''
+            if (
+                occupant is not None
+                and occupant['id'] not in reused_old_ids
+                and occupant_mime == target_mime
+            ):
+                reused_old_ids.add(occupant['id'])
+                reuse_inplace_items.append((item, occupant))
+            else:
+                truly_new_items.append(item)
+
+        # 2.5 提交前强制安全不变式校验（在修改 self.bk 之前拦截任何潜在覆盖/丢失风险）
+        to_delete_items = [it for it in self.staged_add_delete if it['id'] not in reused_old_ids]
+        delete_ids = {it['id'] for it in to_delete_items}
+        delete_bps_low = {it['old_bookpath'].lower() for it in to_delete_items}
+        add_ids = {it['new_id'] for it in truly_new_items}
+        add_bps_list = [it['new_bookpath'].lower() for it in truly_new_items]
+        add_bps_low = set(add_bps_list)
+
+        if not delete_ids.isdisjoint(reused_old_ids):
+            raise RuntimeError(f"提交安全校验失败：待删除与原地复用 ID 冲突 ({delete_ids & reused_old_ids})")
+        if not delete_ids.isdisjoint(add_ids):
+            raise RuntimeError(f"提交安全校验失败：待删除与新增 ID 冲突 ({delete_ids & add_ids})")
+        if not delete_bps_low.isdisjoint(add_bps_low):
+            raise RuntimeError(f"提交安全校验失败：待删除与新增路径冲突 ({delete_bps_low & add_bps_low})")
+        if len(add_bps_list) != len(add_bps_low):
+            raise RuntimeError("提交安全校验失败：新增目标路径存在重复")
+        if not add_bps_low.isdisjoint(self._session_deleted_bookpaths):
+            raise RuntimeError(f"提交安全校验失败：新增路径与本会话历史已删路径冲突 ({add_bps_low & self._session_deleted_bookpaths})")
+        if not add_ids.isdisjoint(self._session_deleted_ids):
+            raise RuntimeError(f"提交安全校验失败：新增 ID 与本会话历史已删 ID 冲突 ({add_ids & self._session_deleted_ids})")
+        for it in self.staged_add_delete:
+            tp = it.get('temp_path')
+            has_valid_temp = bool(tp and os.path.exists(tp) and os.path.getsize(tp) > 0)
+            has_valid_mem = bool(it.get('data'))
+            if not has_valid_temp and not has_valid_mem:
+                raise RuntimeError(f"提交安全校验失败：图片 '{it['id']}' 暂存数据为空，已中止写入")
+
+        # 3. 仅删除未被复用的旧文件（保证 deleted 与 added/modified 路径集合完全不相交）
+        self.has_modified = True
+        for item in to_delete_items:
+            self.bk.deletefile(item['id'])
+            self._session_deleted_ids.add(item['id'])
+            self._session_deleted_bookpaths.add(item['old_bookpath'].lower())
+
+        # 4a. 对复用旧路径的条目执行原地 writefile 覆写
+        for item, occupant in reuse_inplace_items:
+            data = self._read_staged_bytes(item)
+            if not data:
+                raise RuntimeError(f"未找到新图片 '{item['new_basename']}' 的有效非空字节数据")
+            reuse_id = occupant['id']
+            self.bk.writefile(reuse_id, data)
+
+            props = item.get('properties')
+            fallback = item.get('fallback')
+            overlay = item.get('overlay')
+            if (
+                props != occupant.get('properties')
+                or fallback != occupant.get('fallback')
+                or overlay != occupant.get('overlay')
+            ) and hasattr(self.bk, 'set_manifest_epub3_attributes'):
+                try:
+                    self.bk.set_manifest_epub3_attributes(
+                        reuse_id,
+                        properties=props,
+                        fallback=fallback,
+                        overlay=overlay
+                    )
+                except Exception:
+                    pass
+
+            self.staged_id_map[item['id']] = reuse_id
+            self.staged_href_map[item['old_href']] = occupant['old_href']
+            self.staged_bookpath_map[item['old_bookpath']] = occupant['old_bookpath']
+            item['data'] = None
+            self.success_count += 1
+
+        # 4b. 逐个流式添加全新路径的新文件，同时完整保留 EPUB 3 Manifest properties / fallback / overlay
         is_standard = hasattr(self.bk, 'epub_is_standard') and self.bk.epub_is_standard()
         default_img_folder = ""
         if is_standard and hasattr(self.bk, 'group_to_folders'):
@@ -2726,10 +2952,10 @@ class CompressApp:
             except Exception:
                 pass
 
-        for item in self.staged_add_delete:
+        for item in truly_new_items:
             data = self._read_staged_bytes(item)
-            if data is None:
-                raise RuntimeError(f"未找到新图片 '{item['new_basename']}' 的有效字节数据")
+            if not data:
+                raise RuntimeError(f"未找到新图片 '{item['new_basename']}' 的有效非空字节数据")
             mime_type = get_image_mime(item['new_basename'])
             props = item.get('properties')
             fallback = item.get('fallback')
@@ -2812,23 +3038,55 @@ class CompressApp:
 
     def _update_all_references(self):
         """直接更新全书 HTML / CSS / SVG 中的图片路径引用与 OPF 封面 ID"""
+        href_map_lower = {}
+        for k, v in self.staged_href_map.items():
+            kl = k.lower()
+            href_map_lower[kl] = None if kl in href_map_lower else v
+
+        bookpath_map_lower = {}
+        for k, v in self.staged_bookpath_map.items():
+            kl = k.lower()
+            bookpath_map_lower[kl] = None if kl in bookpath_map_lower else v
+
+        def _lookup_href(norm_p):
+            res = self.staged_href_map.get(norm_p)
+            if res is not None:
+                return res
+            res = href_map_lower.get(norm_p.lower())
+            if res is not None:
+                return res
+            if norm_p.startswith('../'):
+                trimmed = norm_p
+                while trimmed.startswith('../'):
+                    trimmed = trimmed[3:]
+                res = self.staged_href_map.get(trimmed)
+                if res is not None:
+                    return res
+                return href_map_lower.get(trimmed.lower())
+            return None
+
+        def _lookup_bookpath(norm_p):
+            res = self.staged_bookpath_map.get(norm_p)
+            if res is not None:
+                return res
+            return bookpath_map_lower.get(norm_p.lower())
+
         def _resolve_new_url(raw_url, current_file_href):
             is_root_abs = raw_url.strip().startswith('/')
             _, raw_extra_suffix = split_url_suffix(raw_url)
             norm_path, _ = normalize_epub_path(current_file_href, raw_url)
             if not norm_path:
                 return raw_url
-            raw_ext = posixpath.splitext(norm_path.lower())[1]
-            if raw_ext and raw_ext not in IMAGE_EXTENSIONS:
-                return raw_url
             if is_root_abs:
-                if norm_path in self.staged_bookpath_map:
-                    return '/' + quote(self.staged_bookpath_map[norm_path], safe='/') + raw_extra_suffix
-                if norm_path in self.staged_href_map:
-                    return '/' + quote(self.staged_href_map[norm_path], safe='/') + raw_extra_suffix
+                new_bp = _lookup_bookpath(norm_path)
+                if new_bp:
+                    return '/' + quote(new_bp, safe='/') + raw_extra_suffix
+                new_h = _lookup_href(norm_path)
+                if new_h:
+                    return '/' + quote(new_h, safe='/') + raw_extra_suffix
                 return raw_url
-            if norm_path in self.staged_href_map:
-                new_href = self.staged_href_map[norm_path]
+            new_href = _lookup_href(norm_path)
+            if new_href:
                 new_rel_path = get_relative_epub_path(current_file_href, new_href)
                 return quote(new_rel_path, safe='/') + raw_extra_suffix
             return raw_url
