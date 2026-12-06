@@ -90,6 +90,9 @@ _RE_TAG_BLOCK = re.compile(rf'<[a-zA-Z0-9_:-]+(?=[\s/>]){_TAG_ATTR_BODY}>', re.I
 _RE_HTML_COMMENT = re.compile(r'<!--.*?-->', re.DOTALL)
 _RE_XML_ENC_BYTES = re.compile(rb'^\s*<\?xml[^>]*encoding=["\']([^"\']+)["\']', re.IGNORECASE)
 _RE_XML_ENC_STR = re.compile(r'(^\s*<\?xml[^>]*?\bencoding=["\'])([^"\']+)(["\'])', re.IGNORECASE)
+_RE_CSS_CHARSET_BYTES = re.compile(rb'^\s*@charset\s+["\']([^"\']+)["\']\s*;', re.IGNORECASE)
+_RE_CSS_CHARSET_STR = re.compile(r'(^\s*@charset\s+["\'])([^"\']+)(["\']\s*;)', re.IGNORECASE)
+_RE_CSS_SIMPLE_ESCAPE = re.compile(r'\\([^0-9a-fA-F\r\n])')
 
 IMAGE_EXTENSIONS = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.tif', '.tiff', '.ico'))
 
@@ -522,12 +525,14 @@ def canonical_epub_path(href):
     return "" if norm == '.' else norm
 
 
-def normalize_epub_path(base_file_href, rel_url):
+def normalize_epub_path(base_file_href, rel_url, is_css=False):
     """根据基准文件路径解析相对或根绝对路径，返回 (规范化路径, query/hash后缀)"""
     if not rel_url:
         return "", ""
 
     unescaped_url = html.unescape(rel_url)
+    if is_css and '\\' in unescaped_url:
+        unescaped_url = _RE_CSS_SIMPLE_ESCAPE.sub(r'\1', unescaped_url)
     clean_url, extra_suffix = split_url_suffix(unescaped_url)
     unquoted = unquote(clean_url).replace('\\', '/').strip()
 
@@ -562,30 +567,52 @@ def get_relative_epub_path(from_file_href, target_book_path):
     return rel.replace('\\', '/')
 
 
-def safe_decode_text(data):
-    """安全解析 XML/SVG/HTML 文本编码，返回 (decoded_text, is_bytes)"""
+def safe_decode_text(data, strict=False):
+    """安全解析 XML/SVG/HTML/CSS 文本编码（支持 UTF-16/UTF-8 BOM、XML encoding 与 CSS @charset），返回 (decoded_text, is_bytes)"""
     if isinstance(data, str):
         return data, False
     if not isinstance(data, bytes):
         return str(data), False
 
-    match = _RE_XML_ENC_BYTES.search(data)
-    if match:
-        enc = match.group(1).decode('ascii', errors='ignore')
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
         try:
-            return data.decode(enc), True
-        except (UnicodeDecodeError, LookupError):
-            pass
+            return data.decode('utf-16'), True
+        except UnicodeDecodeError as e:
+            if strict:
+                raise UnicodeDecodeError(e.encoding, e.object, e.start, e.end, f"UTF-16 文本解码失败: {e.reason}") from e
+
+    if data.startswith(b'\xef\xbb\xbf'):
+        try:
+            return data.decode('utf-8-sig'), True
+        except UnicodeDecodeError as e:
+            if strict:
+                raise UnicodeDecodeError(e.encoding, e.object, e.start, e.end, f"UTF-8 BOM 文本解码失败: {e.reason}") from e
+
+    match = _RE_XML_ENC_BYTES.search(data) or _RE_CSS_CHARSET_BYTES.search(data)
+    if match:
+        enc = match.group(1).decode('ascii', errors='ignore').strip()
+        if enc:
+            try:
+                return data.decode(enc), True
+            except (UnicodeDecodeError, LookupError):
+                pass
 
     try:
         return data.decode('utf-8'), True
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as e:
+        if strict:
+            raise ValueError(f"无法按声明编码或 UTF-8 无损解码文本文件，已中止改写以防内容损坏: {e}") from e
         return data.decode('utf-8', errors='replace'), True
 
 
 def update_xml_encoding_header(text, new_enc="utf-8"):
     """更新 XML 头部的 encoding 声明为 new_enc"""
     return _RE_XML_ENC_STR.sub(rf'\g<1>{new_enc}\g<3>', text, count=1)
+
+
+def update_css_charset_header(text, new_enc="utf-8"):
+    """更新 CSS 头部的 @charset 声明为 new_enc"""
+    return _RE_CSS_CHARSET_STR.sub(rf'\g<1>{new_enc}\g<3>', text, count=1)
 
 
 def get_resample_filter(cur_w, cur_h, new_w, new_h):
@@ -955,36 +982,56 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
 
     exif_obj = None
     exif_rot_needed = False
+    exif_swaps_wh = False
     if hasattr(img_obj, 'getexif'):
         try:
             exif_obj = img_obj.getexif()
-            if exif_obj and exif_obj.get(0x0112, 1) not in (1, 0, None):
+            orient = exif_obj.get(0x0112, 1) if exif_obj else 1
+            if orient not in (1, 0, None):
                 exif_rot_needed = True
+            if orient in (5, 6, 7, 8):
+                exif_swaps_wh = True
         except Exception:
             pass
+
+    rot = img_info.get('rotate', 0) % 360
+    scale_changes = False
+    if opts.get('do_scale'):
+        stype = opts.get('scale_type')
+        cur_w, cur_h = img_obj.size
+        if (rot in (90, 270)) ^ exif_swaps_wh:
+            cur_w, cur_h = cur_h, cur_w
+
+        if stype == "percent" and opts.get('scale_percent') != 100:
+            scale_changes = True
+        elif stype == "width" and opts.get('scale_width') != cur_w:
+            scale_changes = True
+        elif stype == "height" and opts.get('scale_height') != cur_h:
+            scale_changes = True
+
+    # 仅开启“高级无损压缩”（非格式转换）时，若 JPEG 未要求缩放/旋转/去元数据，直接跳过而不因 CMYK/EXIF 方向强行重编码
+    if (
+        opts.get('do_lossless')
+        and not opts.get('do_conv')
+        and orig_fmt == 'JPEG'
+        and target_fmt == 'JPEG'
+        and rot == 0
+        and not scale_changes
+        and not opts.get('strip_meta')
+    ):
+        return False, target_fmt
 
     if img_obj.mode == 'CMYK':
         return True, target_fmt
 
-    rot = img_info.get('rotate', 0)
     if rot != 0 or exif_rot_needed:
         return True, target_fmt
 
     if opts.get('do_conv') and target_fmt != orig_fmt:
         return True, target_fmt
 
-    if opts.get('do_scale'):
-        stype = opts.get('scale_type')
-        cur_w, cur_h = img_obj.size
-        if rot % 360 in (90, 270):
-            cur_w, cur_h = cur_h, cur_w
-
-        if stype == "percent" and opts.get('scale_percent') != 100:
-            return True, target_fmt
-        if stype == "width" and opts.get('scale_width') != cur_w:
-            return True, target_fmt
-        if stype == "height" and opts.get('scale_height') != cur_h:
-            return True, target_fmt
+    if scale_changes:
+        return True, target_fmt
 
     if opts.get('do_depth') and target_fmt == 'PNG' and img_obj.mode not in ('P', '1'):
         return True, target_fmt
@@ -1127,11 +1174,15 @@ def encode_single_image(img_info, opts, raw_data):
         preserved_pnginfo = _extract_png_text_info(img) if (not opts.get('strip_meta') and target_fmt == 'PNG') else None
 
         exif_rot_needed = False
+        exif_swaps_wh = False
         if hasattr(img, 'getexif'):
             try:
                 _raw_exif = img.getexif()
-                if _raw_exif and _raw_exif.get(0x0112, 1) not in (1, 0, None):
+                _orient = _raw_exif.get(0x0112, 1) if _raw_exif else 1
+                if _orient not in (1, 0, None):
                     exif_rot_needed = True
+                if _orient in (5, 6, 7, 8):
+                    exif_swaps_wh = True
             except Exception:
                 pass
 
@@ -1139,7 +1190,7 @@ def encode_single_image(img_info, opts, raw_data):
         scale_changes_size = False
         if opts.get('do_scale'):
             stype = opts.get('scale_type')
-            eff_w, eff_h = (orig_h, orig_w) if ((rot_angle in (90, 270)) ^ exif_rot_needed) else (orig_w, orig_h)
+            eff_w, eff_h = (orig_h, orig_w) if ((rot_angle in (90, 270)) ^ exif_swaps_wh) else (orig_w, orig_h)
             if stype == "percent" and opts.get('scale_percent') != 100:
                 scale_changes_size = True
             elif stype == "width" and opts.get('scale_width') != eff_w:
@@ -1148,8 +1199,19 @@ def encode_single_image(img_info, opts, raw_data):
                 scale_changes_size = True
 
         is_conv_lossless = bool(opts.get('do_conv') and opts.get('conv_type') == 'lossless')
+        # 非显式格式转换时，高级无损压缩面板仅作用于无损格式（PNG/WEBP/TIFF），不因混合列表中的 JPEG 缩放/旋转/去元数据而中止整批任务
+        is_jpeg_passthru_under_adv = (
+            not is_conv_lossless
+            and orig_fmt == 'JPEG'
+            and target_fmt == 'JPEG'
+        )
         is_strict_lossless = bool(
-            is_conv_lossless or (opts.get('do_lossless') and not (opts.get('do_depth') and target_fmt == 'PNG'))
+            is_conv_lossless
+            or (
+                opts.get('do_lossless')
+                and not (opts.get('do_depth') and target_fmt == 'PNG')
+                and not is_jpeg_passthru_under_adv
+            )
         )
 
         # 仅剥离 JPEG 元数据时，优先采用不重新量化 DCT 图像数据的无损段剥离
@@ -1394,7 +1456,7 @@ def encode_single_image(img_info, opts, raw_data):
             elif target_fmt == 'WEBP':
                 save_kwargs['quality'] = opts['webp_qlty']
 
-        if is_conv_lossless or opts.get('do_lossless'):
+        if is_conv_lossless or (opts.get('do_lossless') and not is_jpeg_passthru_under_adv):
             lvl = opts['conv_lossless_level'] if is_conv_lossless else opts['lossless_level']
             if target_fmt == 'JPEG':
                 # 双重保险：严格无损模式绝不允许将 Quality 90/95 当作 JPEG 无损编码
@@ -2682,8 +2744,6 @@ class CompressApp:
                 base_img = convert_cmyk_to_rgb(base_img)
                 if base_img.mode in _HIGH_BIT_GRAY_MODES:
                     base_img = _downscale_high_bit_gray_to_l(base_img)
-                elif base_img.mode == 'F':
-                    base_img = base_img.convert('L')
                 base_img.load()
 
             if img_info.get('rotate', 0):
@@ -2836,8 +2896,6 @@ class CompressApp:
                             cmp_img = convert_cmyk_to_rgb(cmp_raw.copy())
                             if cmp_img.mode in _HIGH_BIT_GRAY_MODES:
                                 cmp_img = _downscale_high_bit_gray_to_l(cmp_img)
-                            elif cmp_img.mode == 'F':
-                                cmp_img = cmp_img.convert('L')
                             cmp_img.load()
                         cmp_q.put((True, (cmp_img, len(new_data), target_fmt, status)))
                     except Exception as cmp_err:
@@ -2900,10 +2958,11 @@ class CompressApp:
                 item_href = canonical_epub_path(item[1])
                 props = str(item[3]) if len(item) >= 4 and item[3] else ""
 
-                if 'cover-image' in props:
+                prop_tokens = set(props.split())
+                if 'cover-image' in prop_tokens:
                     cover_ids.add(item_id)
                     cover_hrefs.add(item_href)
-                if 'cover' in props and item_href.lower().endswith(('.html', '.xhtml')):
+                if 'cover' in prop_tokens and item_href.lower().endswith(('.html', '.xhtml')):
                     cover_html_ids.add(item_id)
                     cover_html_hrefs.add(item_href)
                 if item_id.lower() in ('cover', 'cover-image', 'cover_image'):
@@ -2964,7 +3023,7 @@ class CompressApp:
                     if strict:
                         read_failures.append(msg)
                     continue
-                text, is_bytes = safe_decode_text(data)
+                text, is_bytes = safe_decode_text(data, strict=strict)
                 contents.append((file_id, file_href, text, is_bytes))
             except Exception as e:
                 msg = f"文件 '{file_href}' (ID: {file_id}): {e}"
@@ -3049,32 +3108,38 @@ class CompressApp:
                 continue
 
             try:
-                scan_text = _RE_HTML_COMMENT.sub('', html_text)
-                for tag_match in _RE_TAG_BLOCK.finditer(scan_text):
+                for tok_match in _RE_HTML_TOKEN.finditer(html_text):
                     if cancel_event is not None and cancel_event.is_set():
                         return None
-                    tag_text = tag_match.group(0)
                     tag_urls = []
-                    is_media_tag = bool(_RE_MEDIA_TAG.match(tag_text))
+                    if tok_match.group('style') is not None:
+                        for u in extract_css_urls(tok_match.group('style_body'), allow_xml_entities=True):
+                            tag_urls.append((u, True))
+                    elif tok_match.group('tag') is not None:
+                        tag_text = tok_match.group('tag')
+                        is_media_tag = bool(_RE_MEDIA_TAG.match(tag_text))
 
-                    for attr_name, attr_val, _, _, _ in iter_tag_attributes(tag_text):
-                        if not attr_val:
-                            continue
-                        attr_low = attr_name.lower()
-                        if is_media_tag:
-                            if _RE_IMG_REF_ATTR_NAME.match(attr_name):
-                                tag_urls.append(attr_val)
-                            elif attr_low == 'srcset':
-                                for cand_url, _ in parse_srcset_candidates(attr_val):
-                                    if cand_url:
-                                        tag_urls.append(cand_url)
-                        if attr_low == 'style' or attr_low in _SVG_URL_ATTR_NAMES:
-                            tag_urls.extend(extract_css_urls(attr_val, allow_xml_entities=True))
+                        for attr_name, attr_val, _, _, _ in iter_tag_attributes(tag_text):
+                            if not attr_val:
+                                continue
+                            attr_low = attr_name.lower()
+                            if is_media_tag:
+                                if _RE_IMG_REF_ATTR_NAME.match(attr_name):
+                                    tag_urls.append((attr_val, False))
+                                elif attr_low == 'srcset':
+                                    for cand_url, _ in parse_srcset_candidates(attr_val):
+                                        if cand_url:
+                                            tag_urls.append((cand_url, False))
+                            if attr_low == 'style' or attr_low in _SVG_URL_ATTR_NAMES:
+                                for u in extract_css_urls(attr_val, allow_xml_entities=True):
+                                    tag_urls.append((u, True))
+                    else:
+                        continue
 
                     matched_ids_in_tag = []
-                    for raw_url in tag_urls:
+                    for raw_url, is_css_url in tag_urls:
                         is_root_abs = raw_url.strip().startswith('/')
-                        norm_path, _ = normalize_epub_path(html_href, raw_url)
+                        norm_path, _ = normalize_epub_path(html_href, raw_url, is_css=is_css_url)
                         if not norm_path:
                             continue
                         if is_root_abs:
@@ -4227,10 +4292,10 @@ class CompressApp:
                 return res
             return bookpath_map_lower.get(norm_p.lower())
 
-        def _resolve_new_url(raw_url, current_file_href):
+        def _resolve_new_url(raw_url, current_file_href, is_css=False):
             is_root_abs = raw_url.strip().startswith('/')
             _, raw_extra_suffix = split_url_suffix(raw_url)
-            norm_path, _ = normalize_epub_path(current_file_href, raw_url)
+            norm_path, _ = normalize_epub_path(current_file_href, raw_url, is_css=is_css)
             if not norm_path:
                 return raw_url
             if is_root_abs:
@@ -4272,7 +4337,7 @@ class CompressApp:
                     if attr_low == 'srcset':
                         return _rewrite_srcset_val(attr_val, current_file_href)
                 if attr_low == 'style' or attr_low in _SVG_URL_ATTR_NAMES:
-                    return rewrite_css_urls(attr_val, lambda u: _resolve_new_url(u, current_file_href), allow_xml_entities=True)
+                    return rewrite_css_urls(attr_val, lambda u: _resolve_new_url(u, current_file_href, is_css=True), allow_xml_entities=True)
                 return attr_val
 
             return rewrite_tag_attributes(tag_text, _attr_transform)
@@ -4282,7 +4347,7 @@ class CompressApp:
                 style_open = match.group('style')
                 style_body = match.group('style_body')
                 style_end = match.group('style_end')
-                new_body = rewrite_css_urls(style_body, lambda u: _resolve_new_url(u, current_file_href), allow_xml_entities=True)
+                new_body = rewrite_css_urls(style_body, lambda u: _resolve_new_url(u, current_file_href, is_css=True), allow_xml_entities=True)
                 return f"{style_open}{new_body}{style_end}"
             if match.group('tag') is not None:
                 return _rewrite_tag_refs(match.group('tag'), current_file_href)
@@ -4303,11 +4368,12 @@ class CompressApp:
                 css_data = self.bk.readfile(css_id)
                 if not css_data:
                     continue
-                text, is_bytes = safe_decode_text(css_data)
+                text, is_bytes = safe_decode_text(css_data, strict=True)
 
-                new_text = rewrite_css_urls(text, lambda u, h=css_href: _resolve_new_url(u, h))
+                new_text = rewrite_css_urls(text, lambda u, h=css_href: _resolve_new_url(u, h, is_css=True))
 
                 if new_text != text:
+                    new_text = update_css_charset_header(new_text, "utf-8")
                     self.bk.writefile(css_id, new_text.encode('utf-8') if is_bytes else new_text)
 
         if self.staged_id_map:
@@ -4427,7 +4493,7 @@ def run(bk):
         )
         tk.Label(top_frame, text=info_text, justify=tk.LEFT, font=ui_font).pack(anchor=tk.W)
 
-        cmd_str = f'pip install Pillow --target="{str(_VENDOR_DIR)}"'
+        cmd_str = f'"{sys.executable}" -m pip install Pillow --target="{str(_VENDOR_DIR)}"'
 
         text_box = tk.Text(top_frame, height=3, width=70, bg="#f5f6f7", font=code_font, relief=tk.FLAT)
         text_box.insert(tk.END, cmd_str)
