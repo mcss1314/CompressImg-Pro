@@ -88,7 +88,6 @@ _RE_HTML_TOKEN = re.compile(
     r'|(?P<tag><[a-zA-Z][a-zA-Z0-9_:-]*(?=[\s/>])' + _TAG_ATTR_BODY + r'>)',
     re.IGNORECASE | re.DOTALL
 )
-_RE_TAG_BLOCK = re.compile(rf'<[a-zA-Z0-9_:-]+(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
 _RE_HTML_COMMENT = re.compile(r'<!--.*?-->', re.DOTALL)
 _RE_XML_ENC_BYTES = re.compile(rb'^\s*<\?xml[^>]*encoding=["\']([^"\']+)["\']', re.IGNORECASE)
 _RE_XML_ENC_STR = re.compile(r'(^\s*<\?xml[^>]*?\bencoding=["\'])([^"\']+)(["\'])', re.IGNORECASE)
@@ -1450,8 +1449,8 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 raise ValueError(f"缩放后尺寸超出安全上限 ({new_w}×{new_h} > {MAX_PIXELS} 像素)")
 
             if (new_w, new_h) != (cur_w, cur_h):
-                if not is_strict_lossless and img.mode == 'P':
-                    # Pillow 对 P 模式执行 LANCZOS/BICUBIC/BOX 缩放会退化为最近邻插值，先转真彩色以保证缩放画质
+                if img.mode == 'P':
+                    # 缩放本身会重采样像素，Pillow 对 P 模式执行 LANCZOS/BICUBIC/BOX 会退化为最近邻插值，先转真彩色以保证缩放画质
                     img = img.convert('RGBA' if _image_has_transparency(img) else 'RGB')
                 img = img.resize((new_w, new_h), get_resample_filter(cur_w, cur_h, new_w, new_h))
 
@@ -3012,10 +3011,16 @@ class CompressApp:
             win.grab_set()
 
             def _fit_photo(pil_img, max_w, max_h):
-                w, h = pil_img.size
+                src = pil_img.convert('RGBA') if pil_img.mode in ('LA', 'PA') else pil_img
+                w, h = src.size
                 scale = min(1.0, max_w / float(w) if w > 0 else 1.0, max_h / float(h) if h > 0 else 1.0)
                 pw, ph = max(1, int(w * scale)), max(1, int(h * scale))
-                disp = pil_img.resize((pw, ph), get_resample_filter(w, h, pw, ph)) if (pw, ph) != (w, h) else pil_img
+                if (pw, ph) != (w, h):
+                    if src.mode == 'P':
+                        src = src.convert('RGBA' if _image_has_transparency(src) else 'RGB')
+                    disp = src.resize((pw, ph), get_resample_filter(w, h, pw, ph))
+                else:
+                    disp = src
                 return ImageTk.PhotoImage(disp)
 
             main_f = ttk.Frame(win, padding=15)
