@@ -1450,6 +1450,9 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 raise ValueError(f"缩放后尺寸超出安全上限 ({new_w}×{new_h} > {MAX_PIXELS} 像素)")
 
             if (new_w, new_h) != (cur_w, cur_h):
+                if not is_strict_lossless and img.mode == 'P':
+                    # Pillow 对 P 模式执行 LANCZOS/BICUBIC/BOX 缩放会退化为最近邻插值，先转真彩色以保证缩放画质
+                    img = img.convert('RGBA' if _image_has_transparency(img) else 'RGB')
                 img = img.resize((new_w, new_h), get_resample_filter(cur_w, cur_h, new_w, new_h))
 
         save_kwargs = {'format': target_fmt}
@@ -1818,6 +1821,9 @@ class CompressApp:
         self._modal_pause = False
         self._run_id = 0
         self.inflight_mem_bytes = 0
+        self.active_futures = {}
+        self.process_queue = deque()
+        self._run_cancel_event = None
         self.fatal_error = False
         self.discard_changes = False
         self.has_modified = False
@@ -3733,13 +3739,16 @@ class CompressApp:
                 on_done()
 
     def _finish_failed_run(self):
-        self.active_futures.clear()
+        if hasattr(self, 'active_futures') and isinstance(self.active_futures, dict):
+            self.active_futures.clear()
         self.inflight_mem_bytes = 0
         self._is_processing = False
         if hasattr(self, 'btn_run'):
             self.btn_run.config(style="Error.TButton", text="❌ 准备失败")
         self._show_error_summary()
         self._cleanup_temp_dir()
+        if hasattr(self, 'btn_run') and not self.fatal_error:
+            self.btn_run.config(style="Accent.TButton", text="🚀 执 行 处 理")
         self._set_ui_enabled(True)
 
     def _async_prepare(self, selected_imgs, cover_info, html_contents, run_id, prep_q, cancel_event=None):
@@ -3862,22 +3871,41 @@ class CompressApp:
                     old_bookpath_dir = posixpath.dirname(old_bookpath)
                     old_href_dir = posixpath.dirname(old_href)
 
+                    old_mime = None
+                    if hasattr(self.bk, 'id_to_mime'):
+                        try:
+                            old_mime = self.bk.id_to_mime(img_id)
+                        except Exception:
+                            pass
+                    if not old_mime:
+                        old_mime = get_image_mime(old_basename)
+                    old_mime_norm = normalize_image_mime(old_mime)
+
                     old_raw_ext = old_basename.rsplit('.', 1)[-1] if '.' in old_basename else ''
-                    old_ext = old_raw_ext.upper() if old_raw_ext else 'PNG'
+                    old_ext = old_raw_ext.upper() if old_raw_ext else ''
                     if old_ext == 'JPG':
                         old_ext = 'JPEG'
 
-                    target_fmt_norm = (target_fmt or old_ext).upper()
+                    target_fmt_norm = (target_fmt or old_ext or 'PNG').upper()
                     if target_fmt_norm == 'JPG':
                         target_fmt_norm = 'JPEG'
+                    target_mime_norm = normalize_image_mime(_FORMAT_TO_MIME.get(target_fmt_norm, ''))
 
-                    fmt_changed = bool(opts.get('do_conv')) and (target_fmt_norm != old_ext) and (result is not None)
+                    mime_changed = bool(
+                        result is not None
+                        and target_mime_norm
+                        and old_mime_norm
+                        and target_mime_norm != old_mime_norm
+                    )
+                    fmt_changed = bool(opts.get('do_conv')) and (result is not None) and (
+                        mime_changed or (bool(old_ext) and target_fmt_norm != old_ext) or (not old_ext)
+                    )
                     is_batch_renamed = bool(opts.get('batch_rename')) and (img_id in rename_stems)
 
                     if fmt_changed:
                         new_ext = 'jpg' if target_fmt_norm == 'JPEG' else target_fmt_norm.lower()
                     else:
-                        new_ext = old_raw_ext if old_raw_ext else ('jpg' if target_fmt_norm == 'JPEG' else target_fmt_norm.lower())
+                        new_ext = old_raw_ext
 
                     name_part = rename_stems[img_id] if is_batch_renamed else (old_basename.rsplit('.', 1)[0] if '.' in old_basename else old_basename)
 
@@ -3885,14 +3913,14 @@ class CompressApp:
                     candidate_bookpath = canonical_epub_path(posixpath.join(old_bookpath_dir, candidate_basename)) if old_bookpath_dir else candidate_basename
                     candidate_href = canonical_epub_path(posixpath.join(old_href_dir, candidate_basename)) if old_href_dir else candidate_basename
 
-                    if candidate_bookpath != old_bookpath:
+                    if candidate_bookpath != old_bookpath or mime_changed:
                         if status == 'encoded_lossy_meta_fallback':
                             self.lossy_meta_fallback_files.append(old_basename)
                         if 'cmyk_icc_fallback' in img_warnings:
                             self.cmyk_icc_fallback_files.append(old_basename)
                         if 'webp_exact_fallback' in img_warnings:
                             self.webp_exact_fallback_files.append(old_basename)
-                        # 需要变更文件名/扩展名：先暂存，全部完成后统一预释放旧路径再消解冲突
+                        # 需要变更文件名/扩展名或 Manifest MIME：先暂存，全部完成后统一预释放旧路径再消解冲突
                         temp_path = None
                         if result is not None:
                             temp_path = self._write_temp_bytes(result, prefix="tmp_")
@@ -3902,14 +3930,6 @@ class CompressApp:
                         old_props = self.bk.id_to_properties(img_id) if has_id_props else None
                         old_fallback = self.bk.id_to_fallback(img_id) if hasattr(self.bk, 'id_to_fallback') else None
                         old_overlay = self.bk.id_to_overlay(img_id) if hasattr(self.bk, 'id_to_overlay') else None
-                        old_mime = None
-                        if hasattr(self.bk, 'id_to_mime'):
-                            try:
-                                old_mime = self.bk.id_to_mime(img_id)
-                            except Exception:
-                                pass
-                        if not old_mime:
-                            old_mime = get_image_mime(old_basename)
 
                         self.staged_renames.append({
                             'id': img_id,
@@ -4062,9 +4082,12 @@ class CompressApp:
                 if self.fatal_error:
                     self.btn_run.config(style="Error.TButton", state=tk.DISABLED, text="❌ 提交异常，请关闭窗口")
                 else:
-                    self.init_data()
-                    self._set_ui_enabled(True)
-                    self.refresh_tree()
+                    if self.success_count > 0:
+                        self.init_data()
+                        self._set_ui_enabled(True)
+                        self.refresh_tree()
+                    else:
+                        self._set_ui_enabled(True)
                     self.update_states()
         elif not self._is_cancelled and run_id == self._run_id:
             self._check_queue_job = self.root.after(
