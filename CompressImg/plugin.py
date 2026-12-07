@@ -14,6 +14,7 @@ import tempfile
 import atexit
 import inspect
 import math
+import struct
 import mimetypes
 from io import BytesIO
 from pathlib import Path
@@ -78,11 +79,12 @@ _SVG_URL_ATTR_NAMES = frozenset((
     'cursor', 'shape-outside',
 ))
 # HTML/SVG 顶层词法扫描：区分注释、CDATA、style/script 块与普通开始标签，避免改动正文文本与注释
+_NON_SELF_CLOSING_ATTR_BODY = r'(?:[^>"\'/]|"[^"]*"|\'[^\']*\'|/(?!>))*'
 _RE_HTML_TOKEN = re.compile(
     r'(?P<comment><!--.*?-->)'
     r'|(?P<cdata><!\[CDATA\[.*?\]\]>)'
-    r'|(?P<style><(?P<stag>(?:[a-zA-Z0-9_-]+:)?style)(?=[\s/>])' + _TAG_ATTR_BODY + r'>)(?P<style_body>.*?)(?P<style_end></(?P=stag)\s*>)'
-    r'|(?P<script><(?P<sctag>(?:[a-zA-Z0-9_-]+:)?script)(?=[\s/>])' + _TAG_ATTR_BODY + r'>.*?</(?P=sctag)\s*>)'
+    r'|(?P<style><(?P<stag>(?:[a-zA-Z0-9_-]+:)?style)(?=[\s>])' + _NON_SELF_CLOSING_ATTR_BODY + r'>)(?P<style_body>.*?)(?P<style_end></(?P=stag)\s*>)'
+    r'|(?P<script><(?P<sctag>(?:[a-zA-Z0-9_-]+:)?script)(?=[\s>])' + _NON_SELF_CLOSING_ATTR_BODY + r'>.*?</(?P=sctag)\s*>)'
     r'|(?P<tag><[a-zA-Z][a-zA-Z0-9_:-]*(?=[\s/>])' + _TAG_ATTR_BODY + r'>)',
     re.IGNORECASE | re.DOTALL
 )
@@ -92,7 +94,7 @@ _RE_XML_ENC_BYTES = re.compile(rb'^\s*<\?xml[^>]*encoding=["\']([^"\']+)["\']', 
 _RE_XML_ENC_STR = re.compile(r'(^\s*<\?xml[^>]*?\bencoding=["\'])([^"\']+)(["\'])', re.IGNORECASE)
 _RE_CSS_CHARSET_BYTES = re.compile(rb'^\s*@charset\s+["\']([^"\']+)["\']\s*;', re.IGNORECASE)
 _RE_CSS_CHARSET_STR = re.compile(r'(^\s*@charset\s+["\'])([^"\']+)(["\']\s*;)', re.IGNORECASE)
-_RE_CSS_SIMPLE_ESCAPE = re.compile(r'\\([^0-9a-fA-F\r\n])')
+_RE_CSS_ESCAPE = re.compile(r'\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([^\r\n\f0-9a-fA-F]))')
 
 IMAGE_EXTENSIONS = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.tif', '.tiff', '.ico'))
 
@@ -101,6 +103,7 @@ _STRUCTURAL_INFO_KEYS = frozenset((
     'transparency', 'duration', 'loop', 'background', 'version', 'extension',
     'jfif', 'jfif_version', 'jfif_unit', 'jfif_density', 'dpi', 'aspect',
     'progressive', 'progression', 'interlace', 'compression', 'bitdepth', 'planes',
+    'gamma', 'srgb', 'chromaticity',
 ))
 
 # 明确区分 16 位整数灰度、32 位整数灰度 (I) 与 32 位浮点灰度 (F)
@@ -525,6 +528,23 @@ def canonical_epub_path(href):
     return "" if norm == '.' else norm
 
 
+def _decode_css_escapes(text):
+    """按 CSS Syntax Level 3 规范完整解码十六进制转义（\XXXXXX）与普通反斜杠转义"""
+    if not text or '\\' not in text:
+        return text
+
+    def _repl(m):
+        hex_part = m.group(1)
+        if hex_part is not None:
+            cp = int(hex_part, 16)
+            if cp == 0 or cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                return '\ufffd'
+            return chr(cp)
+        return m.group(2)
+
+    return _RE_CSS_ESCAPE.sub(_repl, text)
+
+
 def normalize_epub_path(base_file_href, rel_url, is_css=False):
     """根据基准文件路径解析相对或根绝对路径，返回 (规范化路径, query/hash后缀)"""
     if not rel_url:
@@ -532,7 +552,7 @@ def normalize_epub_path(base_file_href, rel_url, is_css=False):
 
     unescaped_url = html.unescape(rel_url)
     if is_css and '\\' in unescaped_url:
-        unescaped_url = _RE_CSS_SIMPLE_ESCAPE.sub(r'\1', unescaped_url)
+        unescaped_url = _decode_css_escapes(unescaped_url)
     clean_url, extra_suffix = split_url_suffix(unescaped_url)
     unquoted = unquote(clean_url).replace('\\', '/').strip()
 
@@ -636,25 +656,106 @@ def get_resample_filter(cur_w, cur_h, new_w, new_h):
     return filter_lanczos
 
 
-def convert_cmyk_to_rgb(img):
-    """转换 CMYK 印刷色彩空间为 RGB"""
+def convert_cmyk_to_rgb(img, return_fallback=False):
+    """转换 CMYK 印刷色彩空间为 RGB；当源图携带 ICC 但转换失败回退普通 RGB 时，通过 return_fallback 标记"""
     if img is None or img.mode != 'CMYK':
-        return img
+        return (img, False) if return_fallback else img
 
-    srgb_profile = _get_srgb_profile()
-    if ImageCms is not None and srgb_profile is not None:
-        icc = img.info.get('icc_profile')
-        if icc:
+    icc = img.info.get('icc_profile')
+    icc_fallback = False
+    if icc:
+        srgb_profile = _get_srgb_profile()
+        if ImageCms is not None and srgb_profile is not None:
             try:
                 in_profile = ImageCms.ImageCmsProfile(BytesIO(icc))
-                return ImageCms.profileToProfile(img, in_profile, srgb_profile, outputMode='RGB')
+                out_img = ImageCms.profileToProfile(img, in_profile, srgb_profile, outputMode='RGB')
+                return (out_img, False) if return_fallback else out_img
             except Exception:
-                pass
+                icc_fallback = True
+        else:
+            icc_fallback = True
 
     try:
-        return img.convert('RGB')
+        out_img = img.convert('RGB')
     except Exception:
-        return img
+        out_img = img
+    return (out_img, icc_fallback) if return_fallback else out_img
+
+
+def _append_png_color_chunks(pnginfo, gamma, srgb, chromaticity, has_icc):
+    """将 PNG 色彩解释块 (gAMA / sRGB / cHRM) 写入 PngInfo，避免重编码后色彩解释丢失"""
+    if PngImagePlugin is None:
+        return pnginfo
+
+    to_add = []
+    if (
+        not has_icc
+        and isinstance(srgb, int)
+        and not isinstance(srgb, bool)
+        and 0 <= srgb <= 3
+    ):
+        to_add.append((b'sRGB', bytes([srgb])))
+    if isinstance(gamma, (int, float)) and not isinstance(gamma, bool) and math.isfinite(gamma) and gamma > 0:
+        gamma_int = max(1, min(0xFFFFFFFF, int(round(gamma * 100000.0))))
+        to_add.append((b'gAMA', struct.pack('>I', gamma_int)))
+    if (
+        isinstance(chromaticity, (tuple, list))
+        and len(chromaticity) == 8
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0 for v in chromaticity)
+    ):
+        chrm_ints = [max(0, min(0xFFFFFFFF, int(round(v * 100000.0)))) for v in chromaticity]
+        to_add.append((b'cHRM', struct.pack('>8I', *chrm_ints)))
+
+    if not to_add:
+        return pnginfo
+    if pnginfo is None:
+        pnginfo = PngImagePlugin.PngInfo()
+    for cid, payload in to_add:
+        pnginfo.add(cid, payload)
+    return pnginfo
+
+
+def _patch_jpeg_jfif_density(jpeg_bytes, jfif_unit, jfif_density):
+    """在已编码的 JPEG APP0 JFIF 段中原地回写精确的 density units (0/1/2) 与 X/Y 密度，支持无单位密度比例 (unit=0)"""
+    if not jpeg_bytes or len(jpeg_bytes) < 20 or jpeg_bytes[0:2] != b'\xff\xd8':
+        return jpeg_bytes
+    if jfif_unit not in (0, 1, 2):
+        return jpeg_bytes
+    try:
+        x_den = max(1, min(65535, int(round(jfif_density[0]))))
+        y_den = max(1, min(65535, int(round(jfif_density[1]))))
+    except Exception:
+        return jpeg_bytes
+
+    out = bytearray(jpeg_bytes)
+    n = len(out)
+    pos = 2
+    while pos < n:
+        if out[pos] != 0xFF:
+            break
+        while pos < n and out[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = out[pos]
+        pos += 1
+        if marker in (0xD9, 0xDA):  # EOI / SOS
+            break
+        if marker == 0x01 or marker == 0xD8 or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = (out[pos] << 8) | out[pos + 1]
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        payload_start = pos + 2
+        payload_len = seg_len - 2
+        if marker == 0xE0 and payload_len >= 14 and out[payload_start:payload_start + 5] == b'JFIF\x00':
+            out[payload_start + 7] = int(jfif_unit)
+            struct.pack_into('>HH', out, payload_start + 8, x_den, y_den)
+            return bytes(out)
+        pos += seg_len
+    return jpeg_bytes
 
 
 def _image_has_transparency(img):
@@ -806,11 +907,27 @@ class LosslessCompatibilityError(ValueError):
     pass
 
 
+_JPEG_APP1_META_PREFIXES = (
+    b'Exif\x00\x00',
+    b'http://ns.adobe.com/xap/1.0/\x00',
+    b'http://ns.adobe.com/xmp/extension/\x00',
+)
+_JPEG_APP12_META_PREFIXES = (
+    b'Ducky\x00',
+    b'Picture Info',
+)
+_JPEG_APP13_META_PREFIXES = (
+    b'Photoshop 3.0\x00',
+    b'Adobe_Photoshop2.5:',
+)
+
+
 def strip_jpeg_metadata_lossless(raw_data):
     """
-    在不解码、不重新量化 JPEG DCT 图像数据的前提下无损剥离元数据段：
-    - 剥离：COM (0xFE)、APP1 (EXIF/XMP)、APP13 (IPTC/Photoshop)、其他非核心 APPn 段及 EOI 后尾部附加数据；
-    - 保留：所有图像结构段（SOI/SOF*/DHT/DAC/DQT/DRI/DNL/SOS+ECS/EOI）以及色彩关键段（APP0 JFIF、APP14 Adobe、APP2 ICC_PROFILE）。
+    在不解码、不重新量化 JPEG DCT 图像数据的前提下精准无损剥离已确认元数据段：
+    - 仅剥离已识别的目标元数据段：COM (0xFE)、APP1 (EXIF / XMP / Extended XMP)、APP12 (Ducky / Picture Info)、APP13 (IPTC / Photoshop)；
+    - 默认保留所有图像结构段（SOI/SOF*/DHT/DAC/DQT/DRI/DNL/SOS+ECS/EOI）、色彩关键段（APP0 JFIF、APP14 Adobe、APP2 ICC_PROFILE）及所有未知应用段；
+    - 完整保留 MPF (APP2 MPF\x00) 及其后的段与 EOI 尾部关联图像数据，确保 MPF 内部相对偏移与附加图像不被破坏。
     返回: (stripped_bytes, removed_any)
     若 JPEG 段结构异常或截断，抛出 ValueError。
     """
@@ -824,6 +941,7 @@ def strip_jpeg_metadata_lossless(raw_data):
     removed_any = False
     saw_eoi = False
     saw_sos = False
+    saw_mpf = False
 
     while pos < n:
         if data[pos] != 0xFF:
@@ -839,8 +957,9 @@ def strip_jpeg_metadata_lossless(raw_data):
         if marker == 0xD9:  # EOI
             out.extend((0xFF, 0xD9))
             saw_eoi = True
+            # 保留 EOI 后的尾部关联数据（如 MPF 附加图像、GainMap、Motion Photo 等），绝不盲目截断
             if pos < n:
-                removed_any = True
+                out.extend(data[pos:])
             break
 
         if marker == 0x01 or marker == 0xD8 or (0xD0 <= marker <= 0xD7):
@@ -879,16 +998,22 @@ def strip_jpeg_metadata_lossless(raw_data):
             else:
                 raise ValueError("JPEG 熵编码数据未正常结束")
         else:
+            payload = data[pos + 2:seg_end]
             strip_seg = False
-            if marker == 0xFE:  # COM
-                strip_seg = True
-            elif marker == 0xE0 or marker == 0xEE:  # APP0 (JFIF/JFXX), APP14 (Adobe)
+            if marker == 0xE2 and payload.startswith(b'MPF\x00'):
+                # MPF 多图索引段及其后到 EOI 之间的字节偏移必须保持不变，整体保留
+                saw_mpf = True
                 strip_seg = False
-            elif marker == 0xE2:  # APP2: 保留 ICC_PROFILE，其余剥离
-                payload = data[pos + 2:seg_end]
-                strip_seg = not payload.startswith(b'ICC_PROFILE\x00')
-            elif 0xE1 <= marker <= 0xEF:  # APP1 (EXIF/XMP), APP3..APP13, APP15
-                strip_seg = True
+            elif not saw_mpf:
+                if marker == 0xFE:  # COM
+                    strip_seg = True
+                elif marker == 0xE1:  # APP1: 仅剥离已确认的 EXIF / XMP / Extended XMP
+                    strip_seg = payload.startswith(_JPEG_APP1_META_PREFIXES)
+                elif marker == 0xEC:  # APP12: 仅剥离已确认的 Ducky / Picture Info
+                    strip_seg = payload.startswith(_JPEG_APP12_META_PREFIXES)
+                elif marker == 0xED:  # APP13: 仅剥离已确认的 IPTC / Photoshop
+                    strip_seg = payload.startswith(_JPEG_APP13_META_PREFIXES)
+                # 其他 APP0 / APP2(ICC_PROFILE 等) / APP14 / 未知 APPn 默认全部保留
 
             if strip_seg:
                 removed_any = True
@@ -1008,6 +1133,19 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
             scale_changes = True
         elif stype == "height" and opts.get('scale_height') != cur_h:
             scale_changes = True
+
+    # 若未启用任何像素修改或元数据清理操作（例如仅执行批量重命名），保持原图字节不动，避免对含 EXIF 方向或 CMYK 的图片静默有损重编码
+    has_pixel_or_meta_op = bool(
+        (opts.get('do_conv') and (target_fmt != orig_fmt or opts.get('conv_type') in ('quality', 'lossless')))
+        or opts.get('do_qlty')
+        or scale_changes
+        or rot != 0
+        or opts.get('do_lossless')
+        or (opts.get('do_depth') and target_fmt == 'PNG')
+        or opts.get('strip_meta')
+    )
+    if not has_pixel_or_meta_op:
+        return False, target_fmt
 
     # 仅开启“高级无损压缩”（非格式转换）时，若 JPEG 未要求缩放/旋转/去元数据，直接跳过而不因 CMYK/EXIF 方向强行重编码
     if (
@@ -1135,7 +1273,7 @@ def is_near_grayscale(img, tolerance=8):
     return ImageChops.difference(r, b).getextrema()[1] <= tolerance
 
 
-def encode_single_image(img_info, opts, raw_data):
+def encode_single_image(img_info, opts, raw_data, warnings_out=None):
     """
     统一的单图处理编码管线（供批处理与即时对比预览共用）。
     返回: (new_data_or_None, target_fmt, status)
@@ -1169,9 +1307,20 @@ def encode_single_image(img_info, opts, raw_data):
             orig_fmt = 'JPEG'
         was_cmyk = (img.mode == 'CMYK')
         was_gray_mode = (img.mode in ('L', 'LA', '1', 'F') or img.mode in _HIGH_BIT_GRAY_MODES)
-        orig_icc = None if was_cmyk else img.info.get('icc_profile')
+        # 始终保留原始 ICC，由后续普通模式转换与严格无损 TIFF 保留 CMYK 路径分别决定烘焙或原样回写
+        orig_icc = img.info.get('icc_profile')
         orig_tiff_compression = img.info.get('compression') if orig_fmt == 'TIFF' else None
         preserved_pnginfo = _extract_png_text_info(img) if (not opts.get('strip_meta') and target_fmt == 'PNG') else None
+
+        # 在图像变换前快照 DPI / JFIF 密度、PNG 色彩解释块及结构性显示元数据
+        orig_dpi = img.info.get('dpi')
+        orig_jfif_unit = img.info.get('jfif_unit')
+        orig_jfif_density = img.info.get('jfif_density')
+        orig_jfif_version = img.info.get('jfif_version')
+        orig_progressive = bool(img.info.get('progressive') or img.info.get('progression'))
+        orig_png_gamma = img.info.get('gamma') if orig_fmt == 'PNG' else None
+        orig_png_srgb = img.info.get('srgb') if orig_fmt == 'PNG' else None
+        orig_png_chrm = img.info.get('chromaticity') if orig_fmt == 'PNG' else None
 
         exif_rot_needed = False
         exif_swaps_wh = False
@@ -1263,9 +1412,17 @@ def encode_single_image(img_info, opts, raw_data):
             except Exception:
                 pass
 
-        # 严格无损模式下若目标格式为 TIFF 且源图为 CMYK，保留原始 CMYK 像素不做色彩空间转换
+        # 严格无损模式下若目标格式为 TIFF 且源图为 CMYK，保留原始 CMYK 像素与原始 ICC，不做色彩空间转换
+        cmyk_converted_to_rgb = False
         if not (is_strict_lossless and target_fmt == 'TIFF' and img.mode == 'CMYK'):
-            img = convert_cmyk_to_rgb(img)
+            if img.mode == 'CMYK':
+                # 确保 convert_cmyk_to_rgb 能读取到原 CMYK ICC（exif_transpose 可能丢弃 info）
+                if orig_icc and 'icc_profile' not in img.info:
+                    img.info['icc_profile'] = orig_icc
+                img, cmyk_icc_fallback = convert_cmyk_to_rgb(img, return_fallback=True)
+                cmyk_converted_to_rgb = (img.mode != 'CMYK')
+                if cmyk_icc_fallback and warnings_out is not None and 'cmyk_icc_fallback' not in warnings_out:
+                    warnings_out.append('cmyk_icc_fallback')
 
         if rot_angle != 0:
             img = img.rotate(-rot_angle, expand=True)
@@ -1303,7 +1460,7 @@ def encode_single_image(img_info, opts, raw_data):
 
         def _try_bake_icc():
             nonlocal img, icc_baked_to_srgb, icc_bake_failed
-            if orig_icc and not icc_baked_to_srgb:
+            if orig_icc and not icc_baked_to_srgb and not cmyk_converted_to_rgb and img.mode != 'CMYK':
                 baked_img, ok = convert_icc_to_srgb(img, orig_icc)
                 if ok:
                     img = baked_img
@@ -1410,8 +1567,8 @@ def encode_single_image(img_info, opts, raw_data):
                         img = rgba_tmp.convert('L')
                         img.info.pop('transparency', None)
                         converted_to_gray = True
-                    elif target_fmt == 'BMP':
-                        # BMP 不支持 LA 模式，含半透明通道时跳过灰度降色
+                    elif target_fmt in ('BMP', 'GIF', 'WEBP'):
+                        # BMP/GIF 不支持无损保存 LA 透明灰度，WEBP 会将 LA 扩回 RGBA，含透明通道时跳过灰度降色
                         if only_for_grayscale:
                             return None, target_fmt, 'skipped_no_change'
                     else:
@@ -1470,7 +1627,10 @@ def encode_single_image(img_info, opts, raw_data):
                     save_kwargs['optimize'] = True
             elif target_fmt == 'WEBP':
                 save_kwargs['lossless'] = True
-                save_kwargs['exact'] = True
+                if _get_pillow_version_tuple() >= (9, 4, 0):
+                    save_kwargs['exact'] = True
+                elif warnings_out is not None and 'webp_exact_fallback' not in warnings_out:
+                    warnings_out.append('webp_exact_fallback')
                 save_kwargs['method'] = max(0, min(6, lvl))
 
         # 未显式指定质量/无损参数时（如仅旋转、仅缩放或无法无损剥离元数据而回退有损重编码）
@@ -1495,7 +1655,14 @@ def encode_single_image(img_info, opts, raw_data):
         # 3) 勾选去元数据但 ICC 烘焙失败且兼容：保留原 ICC（仅清除 EXIF/文本等非色彩元数据）；
         # 4) ICC 烘焙失败且目标格式/模式无法保留原 ICC：中止转换，严禁静默丢弃导致偏色。
         is_gray_now = (img.mode in ('L', 'LA', '1', 'F') or img.mode in _HIGH_BIT_GRAY_MODES)
-        icc_mode_compatible = (not icc_baked_to_srgb) and (not converted_to_gray) and (was_gray_mode == is_gray_now)
+        is_cmyk_now = (img.mode == 'CMYK')
+        icc_mode_compatible = (
+            (not icc_baked_to_srgb)
+            and (not cmyk_converted_to_rgb)
+            and (not converted_to_gray)
+            and (was_gray_mode == is_gray_now)
+            and (was_cmyk == is_cmyk_now)
+        )
         should_keep_icc = (
             bool(orig_icc)
             and icc_mode_compatible
@@ -1513,23 +1680,92 @@ def encode_single_image(img_info, opts, raw_data):
             if target_fmt in ('JPEG', 'WEBP'):
                 save_kwargs['icc_profile'] = None
 
-        if not opts.get('strip_meta') and preserved_exif and target_fmt in ('JPEG', 'WEBP', 'PNG', 'TIFF'):
-            save_kwargs['exif'] = preserved_exif
-        if not opts.get('strip_meta') and preserved_pnginfo is not None and target_fmt == 'PNG':
-            save_kwargs['pnginfo'] = preserved_pnginfo
+        # PNG 色彩解释块 (gAMA / sRGB / cHRM)：
+        # - 未发生色彩空间烘焙/CMYK 转 RGB 时，保留原 PNG 色彩解释块，防止色彩解释在重编码中静默丢失；
+        # - 若已明确烘焙至 sRGB 或 CMYK 转 sRGB，则像素已处于标准 sRGB 空间，不再携带旧 gAMA/cHRM，
+        #   在 strip_meta=False 时写入 sRGB(0) 块明确标识目标色彩空间。
+        if target_fmt == 'PNG':
+            pnginfo_out = preserved_pnginfo if not opts.get('strip_meta') else None
+            if not icc_baked_to_srgb and not cmyk_converted_to_rgb:
+                pnginfo_out = _append_png_color_chunks(
+                    pnginfo_out,
+                    orig_png_gamma,
+                    orig_png_srgb,
+                    orig_png_chrm,
+                    has_icc=should_keep_icc,
+                )
+            elif not opts.get('strip_meta') and not should_keep_icc:
+                pnginfo_out = _append_png_color_chunks(
+                    pnginfo_out,
+                    None,
+                    0,
+                    None,
+                    has_icc=False,
+                )
+            if pnginfo_out is not None:
+                save_kwargs['pnginfo'] = pnginfo_out
+
+        pending_jfif_patch = None
+        if not opts.get('strip_meta'):
+            if preserved_exif and target_fmt in ('JPEG', 'WEBP', 'PNG', 'TIFF'):
+                save_kwargs['exif'] = preserved_exif
+
+            # 保留 DPI / JFIF 密度（含无单位密度比例 jfif_unit=0 与厘米密度 jfif_unit=2）及结构性显示元数据
+            swapped_axes = bool((rot_angle in (90, 270)) ^ exif_swaps_wh)
+            valid_dpi = None
+            if (
+                isinstance(orig_dpi, (tuple, list))
+                and len(orig_dpi) == 2
+                and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in orig_dpi)
+            ):
+                valid_dpi = (float(orig_dpi[1]), float(orig_dpi[0])) if swapped_axes else (float(orig_dpi[0]), float(orig_dpi[1]))
+
+            if target_fmt == 'JPEG':
+                valid_jfif_density = (
+                    isinstance(orig_jfif_density, (tuple, list))
+                    and len(orig_jfif_density) == 2
+                    and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in orig_jfif_density)
+                )
+                if orig_jfif_unit in (0, 1, 2) and valid_jfif_density:
+                    jd = (
+                        (max(1, min(65535, int(round(orig_jfif_density[1])))), max(1, min(65535, int(round(orig_jfif_density[0])))))
+                        if swapped_axes
+                        else (max(1, min(65535, int(round(orig_jfif_density[0])))), max(1, min(65535, int(round(orig_jfif_density[1])))))
+                    )
+                    if orig_jfif_unit == 1:
+                        save_kwargs['dpi'] = jd
+                    else:
+                        # unit=0（无单位密度比例）或 unit=2（每厘米像素数）：Pillow save() 无法直接写入，编码后原地回写 APP0 JFIF
+                        pending_jfif_patch = (int(orig_jfif_unit), jd)
+                elif valid_dpi is not None:
+                    save_kwargs['dpi'] = (max(1, int(round(valid_dpi[0]))), max(1, int(round(valid_dpi[1]))))
+                if orig_progressive:
+                    save_kwargs['progressive'] = True
+            elif target_fmt in ('PNG', 'TIFF', 'BMP') and valid_dpi is not None:
+                save_kwargs['dpi'] = valid_dpi
 
         out_io = BytesIO()
         try:
             img.save(out_io, **save_kwargs)
         except Exception:
-            # 某些 TIFF 压缩方式（如 jpeg/packbits）可能不兼容 16/32 位模式，回退无压缩 raw 保存以保精度
+            # 1) 某些 TIFF 压缩方式（如 jpeg/packbits）可能不兼容 16/32 位模式，回退无压缩 raw 保存以保精度
+            # 2) 低版本 Pillow/libwebp 不支持 exact 参数时，回退常规无损 WebP 并记录提示
             if target_fmt == 'TIFF' and 'compression' in save_kwargs:
                 save_kwargs.pop('compression', None)
+                out_io = BytesIO()
+                img.save(out_io, **save_kwargs)
+            elif target_fmt == 'WEBP' and 'exact' in save_kwargs:
+                save_kwargs.pop('exact', None)
+                if warnings_out is not None and 'webp_exact_fallback' not in warnings_out:
+                    warnings_out.append('webp_exact_fallback')
                 out_io = BytesIO()
                 img.save(out_io, **save_kwargs)
             else:
                 raise
         new_data = out_io.getvalue()
+
+        if pending_jfif_patch is not None and target_fmt == 'JPEG':
+            new_data = _patch_jpeg_jfif_density(new_data, pending_jfif_patch[0], pending_jfif_patch[1])
 
         # 防压缩体积膨胀保护（仅质量压缩开启时生效；若勾选去元数据则无需防护，强制输出清理后数据）
         if (
@@ -1547,15 +1783,25 @@ def encode_single_image(img_info, opts, raw_data):
         return new_data, target_fmt, final_status
 
 
+def _get_pillow_version_tuple():
+    """解析当前 Pillow 版本号为三元组 (major, minor, patch)"""
+    if PIL is None:
+        return (0, 0, 0)
+    ver_str = getattr(PIL, '__version__', '')
+    match = re.search(r'^(\d+)\.(\d+)(?:\.(\d+))?', str(ver_str))
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
 def check_dependencies():
     """检查依赖库 Pillow 是否符合运行条件"""
     if PIL is None or Image is None:
         return "Pillow 库未安装或加载异常"
 
     ver_str = getattr(PIL, '__version__', '')
-    match = re.search(r'^(\d+\.\d+(\.\d+)?)', str(ver_str))
-    ver_tuple = tuple(map(int, match.group(1).split('.'))) if match else (0, 0, 0)
-    if ver_tuple < (8, 0):
+    ver_tuple = _get_pillow_version_tuple()
+    if ver_tuple < (8, 0, 0):
         return f"Pillow 版本过低 (当前 {ver_str}，需 >= 8.0.0)"
     return None
 
@@ -1587,6 +1833,7 @@ class CompressApp:
         self._session_deleted_ids = set()
         self._session_deleted_bookpaths = set()
         self._cached_html_contents = None
+        self._cached_css_contents = None
         self._size_sort_order = None  # None | 'desc' | 'asc'
 
         self.prefs = self.load_prefs()
@@ -2836,7 +3083,7 @@ class CompressApp:
                     messagebox.showerror("试压预览失败", f"试压计算异常: {payload}", parent=win)
                     return
 
-                cmp_img, new_bytes, target_fmt, status = payload
+                cmp_img, new_bytes, target_fmt, status, img_warnings = payload
                 if cmp_img is None:
                     right_box.pack_forget()
                     if status == 'kept_original':
@@ -2865,11 +3112,18 @@ class CompressApp:
                 if not right_box.winfo_ismapped():
                     right_box.pack(side=tk.LEFT, padx=8, anchor=tk.N)
 
-                lossy_note = "   [注意：无法无损剥离该 JPEG 元数据，已采用有损重编码]" if status == 'encoded_lossy_meta_fallback' else ""
+                notes = []
+                if status == 'encoded_lossy_meta_fallback':
+                    notes.append("无法无损剥离该 JPEG 元数据，已采用有损重编码")
+                if 'cmyk_icc_fallback' in img_warnings:
+                    notes.append("CMYK ICC 无效，已回退普通 RGB 转换")
+                if 'webp_exact_fallback' in img_warnings:
+                    notes.append("Pillow < 9.4.0 不支持 WebP exact，已回退标准无损")
+                note_str = f"   [注意：{'；'.join(notes)}]" if notes else ""
                 if diff >= 0:
-                    lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   节省 {format_bytes(diff)} (-{pct:.1f}%){lossy_note}")
+                    lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   节省 {format_bytes(diff)} (-{pct:.1f}%){note_str}")
                 else:
-                    lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   增加 {format_bytes(-diff)} (+{-pct:.1f}%){lossy_note}")
+                    lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   增加 {format_bytes(-diff)} (+{-pct:.1f}%){note_str}")
                 _center_win()
 
             def _run_compare():
@@ -2888,16 +3142,17 @@ class CompressApp:
 
                 def _worker():
                     try:
-                        new_data, target_fmt, status = encode_single_image(img_info_snap, opts, raw_data)
+                        img_warnings = []
+                        new_data, target_fmt, status = encode_single_image(img_info_snap, opts, raw_data, warnings_out=img_warnings)
                         if new_data is None:
-                            cmp_q.put((True, (None, 0, target_fmt, status)))
+                            cmp_q.put((True, (None, 0, target_fmt, status, img_warnings)))
                             return
                         with Image.open(BytesIO(new_data)) as cmp_raw:
                             cmp_img = convert_cmyk_to_rgb(cmp_raw.copy())
                             if cmp_img.mode in _HIGH_BIT_GRAY_MODES:
                                 cmp_img = _downscale_high_bit_gray_to_l(cmp_img)
                             cmp_img.load()
-                        cmp_q.put((True, (cmp_img, len(new_data), target_fmt, status)))
+                        cmp_q.put((True, (cmp_img, len(new_data), target_fmt, status, img_warnings)))
                     except Exception as cmp_err:
                         cmp_q.put((False, cmp_err))
 
@@ -3035,7 +3290,70 @@ class CompressApp:
         if strict and read_failures:
             detail = "\n".join(f"  - {line}" for line in read_failures)
             raise RuntimeError(
-                f"全书 XHTML/SVG 引用收集不完整，以下 {len(read_failures)} 个文件读取失败，已中止批量重命名：\n{detail}"
+                f"全书 XHTML/SVG 引用收集不完整，以下 {len(read_failures)} 个文件读取失败，已中止重命名/格式转换：\n{detail}"
+            )
+        return contents
+
+    def _get_css_contents(self, strict=False):
+        """
+        Fail-closed 收集全书外部 CSS 内容并严格解码，供重命名/格式转换提交阶段复用。
+        - 空文件 (b'' / '') 视为合法空 CSS；
+        - 遍历异常、readfile 返回 None、读取或严格解码失败在 strict=True 时一律抛出 RuntimeError，阻止提交。
+        """
+        if self.bk is None:
+            return []
+
+        css_files = []
+        seen_ids = set()
+
+        if hasattr(self.bk, 'css_iter'):
+            try:
+                for css_id, raw_css_href in self.bk.css_iter():
+                    css_files.append((css_id, canonical_epub_path(raw_css_href)))
+                    seen_ids.add(css_id)
+            except Exception as e:
+                if strict:
+                    raise RuntimeError(f"遍历电子书 CSS 列表 (css_iter) 失败: {e}") from e
+
+        if hasattr(self.bk, 'manifest_iter'):
+            try:
+                for item_id, raw_href, item_mime in self.bk.manifest_iter():
+                    if item_id in seen_ids:
+                        continue
+                    if (
+                        (item_mime or '').strip().lower() == 'text/css'
+                        or raw_href.lower().endswith('.css')
+                    ):
+                        css_files.append((item_id, canonical_epub_path(raw_href)))
+                        seen_ids.add(item_id)
+            except Exception as e:
+                if strict:
+                    raise RuntimeError(f"遍历电子书 Manifest 收集 CSS 列表失败: {e}") from e
+
+        contents = []
+        read_failures = []
+        for css_id, css_href in css_files:
+            try:
+                data = self.bk.readfile(css_id)
+                if data is None:
+                    msg = f"CSS 文件 '{css_href}' (ID: {css_id}): 读取返回空数据 (None)"
+                    if strict:
+                        read_failures.append(msg)
+                    continue
+                # 允许合法空 CSS 文件 (b'' 或 '')，并执行严格编码解码
+                text, is_bytes = safe_decode_text(data, strict=strict)
+                contents.append((css_id, css_href, text, is_bytes))
+            except Exception as e:
+                msg = f"CSS 文件 '{css_href}' (ID: {css_id}): {e}"
+                if strict:
+                    read_failures.append(msg)
+                else:
+                    print(f"读取 CSS 文件 {css_href} 内容失败: {e}")
+
+        if strict and read_failures:
+            detail = "\n".join(f"  - {line}" for line in read_failures)
+            raise RuntimeError(
+                f"全书外部 CSS 引用收集不完整，以下 {len(read_failures)} 个文件读取/解码失败，已中止重命名/格式转换：\n{detail}"
             )
         return contents
 
@@ -3299,6 +3617,7 @@ class CompressApp:
         self._set_ui_enabled(False)
         self._cleanup_temp_dir()
         self._cached_html_contents = None
+        self._cached_css_contents = None
 
         try:
             self.btn_run.config(style="Processing.TButton", state=tk.DISABLED, text="⚙ 准备处理...")
@@ -3322,6 +3641,8 @@ class CompressApp:
             self._current_opts = dict(opts)
             self._rename_scan_complete = False
             self.lossy_meta_fallback_files = []
+            self.cmyk_icc_fallback_files = []
+            self.webp_exact_fallback_files = []
 
             # Fail-closed 收集全书已有 Manifest ID 与 Bookpath（任一失败直接中止，禁止继续生成新条目）
             self._collect_manifest_ids_and_bookpaths()
@@ -3344,11 +3665,16 @@ class CompressApp:
             if opts.get('batch_rename'):
                 cover_info = self._get_cover_hrefs_and_ids(strict=True)
                 self._cached_html_contents = self._get_html_and_svg_contents(strict=True)
+                self._cached_css_contents = self._get_css_contents(strict=True)
                 self._prep_status = 'pending'
                 self.executor.submit(
                     self._async_prepare, selected_imgs, cover_info, self._cached_html_contents, current_run_id, prep_q, cancel_event
                 )
             else:
+                # 格式转换同样可能导致扩展名变更与全书引用改写，提前执行 Fail-Closed HTML/SVG 与 CSS 预检并缓存
+                if opts.get('do_conv'):
+                    self._cached_html_contents = self._get_html_and_svg_contents(strict=True)
+                    self._cached_css_contents = self._get_css_contents(strict=True)
                 self._prep_status = 'done'
                 self._fill_executor(opts, current_run_id, result_q)
 
@@ -3439,9 +3765,10 @@ class CompressApp:
 
         orig_len = len(raw_data)
         try:
-            new_data, target_fmt, status = encode_single_image(img_info, opts, raw_data)
+            img_warnings = []
+            new_data, target_fmt, status = encode_single_image(img_info, opts, raw_data, warnings_out=img_warnings)
             if not self._is_cancelled and run_id == self._run_id:
-                result_q.put((True, img_info['id'], new_data, target_fmt, orig_len, status))
+                result_q.put((True, img_info['id'], new_data, target_fmt, orig_len, status, img_warnings))
         except UnidentifiedImageError:
             if not self._is_cancelled and run_id == self._run_id:
                 result_q.put((False, img_info['id'], "无法识别的图像格式或图片文件已损坏 (UnidentifiedImageError)", None, orig_len, 'error'))
@@ -3510,7 +3837,12 @@ class CompressApp:
 
         try:
             while not self._is_cancelled and run_id == self._run_id:
-                success, img_id, result, target_fmt, orig_len, status = result_q.get_nowait()
+                item_res = result_q.get_nowait()
+                if len(item_res) >= 7:
+                    success, img_id, result, target_fmt, orig_len, status, img_warnings = item_res[:7]
+                else:
+                    success, img_id, result, target_fmt, orig_len, status = item_res
+                    img_warnings = []
                 self.processed_count += 1
 
                 if not success:
@@ -3556,6 +3888,10 @@ class CompressApp:
                     if candidate_bookpath != old_bookpath:
                         if status == 'encoded_lossy_meta_fallback':
                             self.lossy_meta_fallback_files.append(old_basename)
+                        if 'cmyk_icc_fallback' in img_warnings:
+                            self.cmyk_icc_fallback_files.append(old_basename)
+                        if 'webp_exact_fallback' in img_warnings:
+                            self.webp_exact_fallback_files.append(old_basename)
                         # 需要变更文件名/扩展名：先暂存，全部完成后统一预释放旧路径再消解冲突
                         temp_path = None
                         if result is not None:
@@ -3599,6 +3935,10 @@ class CompressApp:
                         # 原地覆盖同样暂存至临时文件，待全批次无错后统一提交，避免部分失败产生半提交
                         if status == 'encoded_lossy_meta_fallback':
                             self.lossy_meta_fallback_files.append(old_basename)
+                        if 'cmyk_icc_fallback' in img_warnings:
+                            self.cmyk_icc_fallback_files.append(old_basename)
+                        if 'webp_exact_fallback' in img_warnings:
+                            self.webp_exact_fallback_files.append(old_basename)
                         temp_path = self._write_temp_bytes(result, prefix="inp_")
                         if temp_path is not None:
                             result = None
@@ -3671,6 +4011,7 @@ class CompressApp:
 
             self._cleanup_temp_dir()
             self._cached_html_contents = None
+            self._cached_css_contents = None
             self._is_processing = False
 
             if not self._is_cancelled:
@@ -3687,19 +4028,33 @@ class CompressApp:
                         delta_str = f"增加 {format_bytes(-diff_bytes)} (+{-pct:.1f}%)"
 
                     skip_detail = f"（含防膨胀保留 {self.kept_orig_count} 张）" if self.kept_orig_count else ""
-                    lossy_fallback_notice = ""
+                    def _fmt_sample_names(names):
+                        s = "、".join(names[:5])
+                        if len(names) > 5:
+                            s += f" 等 {len(names)} 张"
+                        return s
+
+                    extra_notices = []
                     if getattr(self, 'lossy_meta_fallback_files', None):
-                        sample_names = "、".join(self.lossy_meta_fallback_files[:5])
-                        if len(self.lossy_meta_fallback_files) > 5:
-                            sample_names += f" 等 {len(self.lossy_meta_fallback_files)} 张"
-                        lossy_fallback_notice = (
+                        extra_notices.append(
                             f"\n• 有损重编码提示：有 {len(self.lossy_meta_fallback_files)} 张 JPEG 因存在 EXIF 方向旋转/CMYK/结构限制无法无损剥离元数据，"
-                            f"已采用有损重编码完成清理（{sample_names}）"
+                            f"已采用有损重编码完成清理（{_fmt_sample_names(self.lossy_meta_fallback_files)}）"
                         )
+                    if getattr(self, 'cmyk_icc_fallback_files', None):
+                        extra_notices.append(
+                            f"\n• CMYK ICC 回退提示：有 {len(self.cmyk_icc_fallback_files)} 张 CMYK 图片携带的 ICC 配置文件无效或不可用，"
+                            f"已回退为普通 RGB 转换（{_fmt_sample_names(self.cmyk_icc_fallback_files)}）"
+                        )
+                    if getattr(self, 'webp_exact_fallback_files', None):
+                        extra_notices.append(
+                            f"\n• WebP exact 回退提示：当前 Pillow 版本低于 9.4.0，不支持无损 WebP exact 参数，"
+                            f"有 {len(self.webp_exact_fallback_files)} 张图片已回退为标准无损 WebP 编码（{_fmt_sample_names(self.webp_exact_fallback_files)}）"
+                        )
+                    extra_notice_str = "".join(extra_notices)
                     summary_msg = (
                         f"图片处理完成并已刷入 Sigil 缓冲区！\n\n"
                         f"• 处理写入：{self.success_count} 张  |  跳过：{self.skipped_count + self.kept_orig_count} 张{skip_detail}\n"
-                        f"• 体积变化：{format_bytes(self.total_orig_bytes)} → {format_bytes(self.total_new_bytes)}（{delta_str}）{lossy_fallback_notice}\n\n"
+                        f"• 体积变化：{format_bytes(self.total_orig_bytes)} → {format_bytes(self.total_new_bytes)}（{delta_str}）{extra_notice_str}\n\n"
                         f"提示：关闭本插件窗口后，Sigil 主界面将自动刷新并呈现最新更改。"
                     )
                     messagebox.showinfo("处理完成", summary_msg, parent=self.root)
@@ -3829,6 +4184,12 @@ class CompressApp:
             raise RuntimeError("全书引用收集不完整，禁止进入重命名提交阶段。")
         if self.staged_renames and not getattr(self, '_manifest_inventory_complete', False):
             raise RuntimeError("Manifest ID 与 Bookpath 收集不完整，禁止进入重命名提交阶段。")
+        # 任何路径触发的资源改名（含格式转换改名）在写入 self.bk 前均必须完成 HTML/SVG 与外部 CSS 的 Fail-Closed 预检与缓存
+        if self.staged_renames:
+            if self._cached_html_contents is None:
+                self._cached_html_contents = self._get_html_and_svg_contents(strict=True)
+            if self._cached_css_contents is None:
+                self._cached_css_contents = self._get_css_contents(strict=True)
 
         for item in self.staged_inplace:
             data = self._read_staged_bytes(item)
@@ -3852,18 +4213,24 @@ class CompressApp:
 
     def _iter_manifest_epub3_snapshot(self):
         """
-        fail-closed 遍历全书 Manifest 并收集每个条目的 properties / fallback / overlay。
-        返回: {manifest_id: {'properties': ..., 'fallback': ..., 'overlay': ...}}
+        fail-closed 遍历全书 Manifest 并收集每个条目的 mime / properties / fallback / overlay。
+        返回: {manifest_id: {'mime': ..., 'properties': ..., 'fallback': ..., 'overlay': ...}}
         """
         snapshot = {}
+        has_mime = hasattr(self.bk, 'id_to_mime')
         has_props = hasattr(self.bk, 'id_to_properties')
         has_fb = hasattr(self.bk, 'id_to_fallback')
         has_ov = hasattr(self.bk, 'id_to_overlay')
+
+        def _norm_mime(val):
+            norm = self._normalize_manifest_attr(val)
+            return norm.lower() if norm else None
 
         if hasattr(self.bk, 'manifest_epub3_iter'):
             entries = list(self.bk.manifest_epub3_iter())
             for entry in entries:
                 mid = entry[0]
+                raw_mime = entry[2] if len(entry) >= 3 and entry[2] else (self.bk.id_to_mime(mid) if has_mime else None)
                 props = self._normalize_manifest_attr(entry[3]) if len(entry) >= 4 else (
                     self._normalize_manifest_attr(self.bk.id_to_properties(mid)) if has_props else None
                 )
@@ -3873,15 +4240,16 @@ class CompressApp:
                 ov = self._normalize_manifest_attr(entry[5]) if len(entry) >= 6 else (
                     self._normalize_manifest_attr(self.bk.id_to_overlay(mid)) if has_ov else None
                 )
-                snapshot[mid] = {'properties': props, 'fallback': fb, 'overlay': ov}
+                snapshot[mid] = {'mime': _norm_mime(raw_mime), 'properties': props, 'fallback': fb, 'overlay': ov}
         else:
             entries = list(self.bk.manifest_iter())
             for entry in entries:
                 mid = entry[0]
+                raw_mime = entry[2] if len(entry) >= 3 and entry[2] else (self.bk.id_to_mime(mid) if has_mime else None)
                 props = self._normalize_manifest_attr(self.bk.id_to_properties(mid)) if has_props else None
                 fb = self._normalize_manifest_attr(self.bk.id_to_fallback(mid)) if has_fb else None
                 ov = self._normalize_manifest_attr(self.bk.id_to_overlay(mid)) if has_ov else None
-                snapshot[mid] = {'properties': props, 'fallback': fb, 'overlay': ov}
+                snapshot[mid] = {'mime': _norm_mime(raw_mime), 'properties': props, 'fallback': fb, 'overlay': ov}
         return snapshot
 
     @staticmethod
@@ -3971,6 +4339,11 @@ class CompressApp:
                 if ov not in final_ids or ov == mid or ov in self._session_deleted_ids:
                     raise RuntimeError(
                         f"最终 Manifest 校验失败：条目 '{mid}' 的 media-overlay='{ov}' 未指向有效条目。"
+                    )
+                ov_mime = final_snapshot[ov].get('mime')
+                if ov_mime != 'application/smil+xml':
+                    raise RuntimeError(
+                        f"最终 Manifest 校验失败：条目 '{mid}' 的 media-overlay='{ov}' 目标 MIME 为 {ov_mime!r}，必须为 'application/smil+xml'。"
                     )
 
         self._validate_fallback_acyclic(final_fallback_graph, stage="最终全量验证")
@@ -4118,10 +4491,24 @@ class CompressApp:
                 raise RuntimeError(
                     f"EPUB 3 Manifest 属性迁移失败：条目 '{mid}' 引用的 fallback ID '{fb_id}' 无效或指向自身，已中止提交。"
                 )
+        expected_mime_map = {
+            mid: attrs.get('mime')
+            for mid, attrs in manifest_snapshot.items()
+            if mid not in delete_ids and mid not in self._session_deleted_ids
+        }
+        for item, _props, _fb, _ov in new_item_targets:
+            resolved_m = self._resolve_item_mime(item, item['new_basename'])
+            expected_mime_map[item['new_id']] = resolved_m.strip().lower() if resolved_m else None
+
         for mid, ov_id in expected_overlay_map.items():
             if ov_id not in valid_manifest_ids or ov_id == mid:
                 raise RuntimeError(
                     f"EPUB 3 Manifest 属性迁移失败：条目 '{mid}' 引用的 media-overlay ID '{ov_id}' 无效或指向自身，已中止提交。"
+                )
+            ov_mime = expected_mime_map.get(ov_id)
+            if ov_mime != 'application/smil+xml':
+                raise RuntimeError(
+                    f"EPUB 3 Manifest 属性迁移失败：条目 '{mid}' 引用的 media-overlay ID '{ov_id}' 目标 MIME 为 {ov_mime!r}，必须为 'application/smil+xml'，已中止提交。"
                 )
 
         self._validate_fallback_acyclic(expected_fallback_graph, stage="提交前预检")
@@ -4347,7 +4734,8 @@ class CompressApp:
                 style_open = match.group('style')
                 style_body = match.group('style_body')
                 style_end = match.group('style_end')
-                new_body = rewrite_css_urls(style_body, lambda u: _resolve_new_url(u, current_file_href, is_css=True), allow_xml_entities=True)
+                allow_entities = '<![CDATA[' not in style_body
+                new_body = rewrite_css_urls(style_body, lambda u: _resolve_new_url(u, current_file_href, is_css=True), allow_xml_entities=allow_entities)
                 return f"{style_open}{new_body}{style_end}"
             if match.group('tag') is not None:
                 return _rewrite_tag_refs(match.group('tag'), current_file_href)
@@ -4362,19 +4750,16 @@ class CompressApp:
                 new_text = update_xml_encoding_header(new_text, "utf-8")
                 self.bk.writefile(file_id, new_text.encode('utf-8') if is_bytes else new_text)
 
-        if hasattr(self.bk, 'css_iter'):
-            for css_id, raw_css_href in self.bk.css_iter():
-                css_href = canonical_epub_path(raw_css_href)
-                css_data = self.bk.readfile(css_id)
-                if not css_data:
-                    continue
-                text, is_bytes = safe_decode_text(css_data, strict=True)
+        # 复用已通过 Fail-Closed 预检并缓存的外部 CSS 内容，避免提交阶段临时读取失败导致半提交
+        css_items = self._cached_css_contents if self._cached_css_contents is not None else self._get_css_contents(strict=True)
+        for css_id, css_href, text, is_bytes in css_items:
+            if not text:
+                continue
+            new_text = rewrite_css_urls(text, lambda u, h=css_href: _resolve_new_url(u, h, is_css=True))
 
-                new_text = rewrite_css_urls(text, lambda u, h=css_href: _resolve_new_url(u, h, is_css=True))
-
-                if new_text != text:
-                    new_text = update_css_charset_header(new_text, "utf-8")
-                    self.bk.writefile(css_id, new_text.encode('utf-8') if is_bytes else new_text)
+            if new_text != text:
+                new_text = update_css_charset_header(new_text, "utf-8")
+                self.bk.writefile(css_id, new_text.encode('utf-8') if is_bytes else new_text)
 
         if self.staged_id_map:
             metadata = self.bk.getmetadataxml()
@@ -4388,8 +4773,10 @@ class CompressApp:
                         return tag
 
                     def _meta_attr_transform(attr_name, attr_val, _quote_ch):
-                        if attr_name.lower() == 'content' and attr_val in self.staged_id_map:
-                            return self.staged_id_map[attr_val]
+                        if attr_name.lower() == 'content':
+                            stripped_val = attr_val.strip()
+                            if stripped_val in self.staged_id_map:
+                                return self.staged_id_map[stripped_val]
                         return attr_val
 
                     return rewrite_tag_attributes(tag, _meta_attr_transform)
