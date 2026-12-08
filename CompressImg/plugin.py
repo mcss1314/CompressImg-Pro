@@ -93,7 +93,9 @@ _RE_XML_ENC_BYTES = re.compile(rb'^\s*<\?xml[^>]*encoding=["\']([^"\']+)["\']', 
 _RE_XML_ENC_STR = re.compile(r'(^\s*<\?xml[^>]*?\bencoding=["\'])([^"\']+)(["\'])', re.IGNORECASE)
 _RE_CSS_CHARSET_BYTES = re.compile(rb'^\s*@charset\s+["\']([^"\']+)["\']\s*;', re.IGNORECASE)
 _RE_CSS_CHARSET_STR = re.compile(r'(^\s*@charset\s+["\'])([^"\']+)(["\']\s*;)', re.IGNORECASE)
-_RE_CSS_ESCAPE = re.compile(r'\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([^\r\n\f0-9a-fA-F]))')
+_RE_CSS_ESCAPE = re.compile(
+    r'\\(?:(?P<newline>\r\n|[\n\r\f])|(?P<hex>[0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(?P<char>[^\r\n\f0-9a-fA-F]))'
+)
 
 IMAGE_EXTENSIONS = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.tif', '.tiff', '.ico'))
 
@@ -269,8 +271,33 @@ def rewrite_tag_attributes(tag_text, transform_fn):
     return "".join(out)
 
 
+_CSS_WHITESPACE = frozenset((' ', '\t', '\n', '\r', '\f'))
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
 def _is_css_ident_char(ch):
     return ch.isalnum() or ch in ('_', '-') or ord(ch) > 127
+
+
+def _is_css_non_printable(ch):
+    """按 CSS Syntax Level 3 §4.2 判断非打印码点：U+0000..U+0008、U+000B、U+000E..U+001F、U+007F"""
+    cp = ord(ch)
+    return (0x00 <= cp <= 0x08) or cp == 0x0B or (0x0E <= cp <= 0x1F) or cp == 0x7F
+
+
+def _consume_bad_url_remnants(css_text, pos):
+    """按 CSS Syntax Level 3 §4.3.14 消费 bad-url 剩余字符，直至未转义的 ')' 或 EOF"""
+    n = len(css_text)
+    k = pos
+    while k < n:
+        c = css_text[k]
+        if c == ')':
+            return k + 1
+        if c == '\\' and k + 1 < n and css_text[k + 1] not in ('\n', '\r', '\f'):
+            k += 2
+            continue
+        k += 1
+    return n
 
 
 _RE_XML_QUOTE_ENTITY = re.compile(r'&(?:quot|apos|#34|#x22|#39|#x27);', re.IGNORECASE)
@@ -324,23 +351,26 @@ def _scan_css_urls(css_text, allow_xml_entities=False):
             prev_ok = (i == 0) or (not _is_css_ident_char(css_text[i - 1]))
             if prev_ok:
                 j = i + 3
-                while j < n and css_text[j].isspace():
-                    j += 1
                 if j < n and css_text[j] == '(':
                     j += 1
-                    while j < n and css_text[j].isspace():
+                    while j < n and css_text[j] in _CSS_WHITESPACE:
                         j += 1
                     q_tok, q_kind = _match_quote_token(css_text, j, allow_xml_entities=allow_xml_entities)
                     if q_tok is not None:
-                        # 带引号 URL 参数（原生引号或 XML 实体引号）：允许内部括号与反斜杠转义
+                        # 带引号 URL 参数（原生引号或 XML 实体引号）：允许内部括号与反斜杠转义，禁止未转义换行 (bad-string)
                         val_start = j + len(q_tok)
                         k = val_start
                         end_tok = None
                         while k < n:
                             c = css_text[k]
                             if c == '\\' and k + 1 < n:
-                                k += 2
+                                if css_text[k + 1] == '\r' and k + 2 < n and css_text[k + 2] == '\n':
+                                    k += 3
+                                else:
+                                    k += 2
                                 continue
+                            if c in ('\n', '\r', '\f'):
+                                break
                             cand_tok, cand_kind = _match_quote_token(css_text, k, allow_xml_entities=allow_xml_entities)
                             if cand_tok is not None and cand_kind == q_kind:
                                 end_tok = cand_tok
@@ -349,35 +379,67 @@ def _scan_css_urls(css_text, allow_xml_entities=False):
                         if end_tok is not None:
                             val_end = k
                             m_close = k + len(end_tok)
-                            while m_close < n and css_text[m_close].isspace():
+                            while m_close < n and css_text[m_close] in _CSS_WHITESPACE:
                                 m_close += 1
                             if m_close < n and css_text[m_close] == ')':
                                 matches.append((val_start, val_end, css_text[val_start:val_end], q_tok))
                                 i = m_close + 1
                                 continue
+                            i = m_close
+                            continue
+                        # bad-string（未转义换行或 EOF）：按 CSS Syntax Level 3 停在换行处/EOF，跳过已扫部分防误提取内部伪 URL
+                        i = k
+                        continue
                     else:
-                        # 不带引号 URL 参数：允许反斜杠转义（如 \( \) \ ）
+                        # 不带引号 URL 参数：严格按 CSS Syntax Level 3 区分开头/末尾/内部 CSS whitespace 与转义空白
                         val_start = j
                         k = j
+                        val_end = None
+                        invalid = False
                         while k < n:
                             c = css_text[k]
-                            if c == '\\' and k + 1 < n:
-                                k += 2
+                            if c == '\\':
+                                # 反斜杠后跟换行符 (LF/CR/FF) 或 EOF 属于非法转义 (bad-url)
+                                if k + 1 >= n or css_text[k + 1] in ('\n', '\r', '\f'):
+                                    invalid = True
+                                    break
+                                if css_text[k + 1] in _HEX_DIGITS:
+                                    k += 1
+                                    hex_count = 0
+                                    while k < n and hex_count < 6 and css_text[k] in _HEX_DIGITS:
+                                        k += 1
+                                        hex_count += 1
+                                    # 十六进制转义后的至多 1 个 CSS 空白（CRLF 视为 1 个）属于转义终止符
+                                    if k + 1 < n and css_text[k] == '\r' and css_text[k + 1] == '\n':
+                                        k += 2
+                                    elif k < n and css_text[k] in _CSS_WHITESPACE:
+                                        k += 1
+                                else:
+                                    k += 2
                                 continue
                             if c == ')':
+                                val_end = k
                                 break
-                            if c in ('"', "'", '\n', '\r'):
+                            if c in _CSS_WHITESPACE:
+                                # 仅允许末尾 CSS whitespace 紧接 ')'；若后续仍有内容则属于内部未转义空白 (bad-url)
+                                val_end = k
+                                while k < n and css_text[k] in _CSS_WHITESPACE:
+                                    k += 1
+                                if k >= n or css_text[k] != ')':
+                                    invalid = True
+                                break
+                            if c in ('"', "'", '(') or _is_css_non_printable(c):
+                                invalid = True
                                 break
                             k += 1
-                        if k < n and css_text[k] == ')':
-                            raw_seg = css_text[val_start:k]
-                            trimmed = raw_seg.strip()
-                            if trimmed:
-                                lead_ws = len(raw_seg) - len(raw_seg.lstrip())
-                                trail_ws = len(raw_seg) - len(raw_seg.rstrip())
-                                matches.append((val_start + lead_ws, k - trail_ws, trimmed, None))
+                        if not invalid and val_end is not None and k < n and css_text[k] == ')':
+                            if val_end > val_start:
+                                matches.append((val_start, val_end, css_text[val_start:val_end], None))
                             i = k + 1
                             continue
+                        # bad-url（或未闭合的 url(...)）：消费剩余内容直至未转义的 ')' 或 EOF，防止误提取内部伪 URL
+                        i = _consume_bad_url_remnants(css_text, k)
+                        continue
 
         # 3. 位于 url(...) 之外的普通 CSS 字符串字面量（含 XML 实体引号字符串，跳过内部伪 url(...)）
         str_tok, str_kind = _match_quote_token(css_text, i, allow_xml_entities=allow_xml_entities)
@@ -386,8 +448,13 @@ def _scan_css_urls(css_text, allow_xml_entities=False):
             while i < n:
                 c = css_text[i]
                 if c == '\\' and i + 1 < n:
-                    i += 2
+                    if css_text[i + 1] == '\r' and i + 2 < n and css_text[i + 2] == '\n':
+                        i += 3
+                    else:
+                        i += 2
                     continue
+                if c in ('\n', '\r', '\f'):
+                    break
                 cand_tok, cand_kind = _match_quote_token(css_text, i, allow_xml_entities=allow_xml_entities)
                 if cand_tok is not None and cand_kind == str_kind:
                     i += len(cand_tok)
@@ -528,18 +595,23 @@ def canonical_epub_path(href):
 
 
 def _decode_css_escapes(text):
-    """按 CSS Syntax Level 3 规范完整解码十六进制转义（\XXXXXX）与普通反斜杠转义"""
+    """按 CSS Syntax Level 3 规范解码转义换行（CRLF/LF/CR/FF）、普通反斜杠转义与十六进制转义（\\XXXXXX）"""
     if not text or '\\' not in text:
         return text
 
     def _repl(m):
-        hex_part = m.group(1)
+        if m.group('newline') is not None:
+            return ''
+        char_part = m.group('char')
+        if char_part is not None:
+            return char_part
+        hex_part = m.group('hex')
         if hex_part is not None:
             cp = int(hex_part, 16)
             if cp == 0 or cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
                 return '\ufffd'
             return chr(cp)
-        return m.group(2)
+        return m.group(0)
 
     return _RE_CSS_ESCAPE.sub(_repl, text)
 
