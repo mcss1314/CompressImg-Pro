@@ -1,0 +1,15 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Local plugin runtime / vendor artifacts
+.sigil_compress_plugin_prefs.json
+CompressImg/vendor/
+
+# Release archives & OS metadata
+*.zip
+.DS_Store
+Thumbs.db
