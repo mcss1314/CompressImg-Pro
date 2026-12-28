@@ -56,7 +56,7 @@ def setup_environment():
 setup_environment()
 
 import tkinter as tk
-from tkinter import ttk, messagebox, font as tkfont
+from tkinter import ttk, messagebox
 
 # 正则匹配表达式（结合词法级属性扫描与 CSS 词法扫描，避免误匹配属性值内部文本、注释或字符串）
 _TAG_ATTR_BODY = r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*'
@@ -90,9 +90,10 @@ _RE_HTML_TOKEN = re.compile(
 )
 _RE_HTML_COMMENT = re.compile(r'<!--.*?-->', re.DOTALL)
 _RE_XML_ENC_BYTES = re.compile(rb'^\s*<\?xml[^>]*encoding=["\']([^"\']+)["\']', re.IGNORECASE)
-_RE_XML_ENC_STR = re.compile(r'(^\s*<\?xml[^>]*?\bencoding=["\'])([^"\']+)(["\'])', re.IGNORECASE)
+_RE_XML_ENC_STR = re.compile(r'(^\ufeff?\s*<\?xml[^>]*?\bencoding=["\'])([^"\']+)(["\'])', re.IGNORECASE)
 _RE_CSS_CHARSET_BYTES = re.compile(rb'^\s*@charset\s+["\']([^"\']+)["\']\s*;', re.IGNORECASE)
-_RE_CSS_CHARSET_STR = re.compile(r'(^\s*@charset\s+["\'])([^"\']+)(["\']\s*;)', re.IGNORECASE)
+_RE_CSS_CHARSET_STR = re.compile(r'(^\ufeff?\s*@charset\s+["\'])([^"\']+)(["\']\s*;)', re.IGNORECASE)
+_RE_BARE_AMP = re.compile(r'&(?!#(?:\d+|x[0-9a-fA-F]+);|[A-Za-z][A-Za-z0-9]+;)')
 _RE_CSS_ESCAPE = re.compile(
     r'\\(?:(?P<newline>\r\n|[\n\r\f])|(?P<hex>[0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(?P<char>[^\r\n\f0-9a-fA-F]))'
 )
@@ -102,10 +103,34 @@ IMAGE_EXTENSIONS = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', 
 # 属于图像结构/显示控制而非隐私元数据的 Pillow info 键集合
 _STRUCTURAL_INFO_KEYS = frozenset((
     'transparency', 'duration', 'loop', 'background', 'version', 'extension',
-    'jfif', 'jfif_version', 'jfif_unit', 'jfif_density', 'dpi', 'aspect',
+    'jfif', 'jfif_version', 'jfif_unit', 'jfif_density', 'dpi', 'resolution', 'aspect',
     'progressive', 'progression', 'interlace', 'compression', 'bitdepth', 'planes',
     'gamma', 'srgb', 'chromaticity',
 ))
+
+# TIFF 6.0 结构性 IFD 标签（非隐私元数据；274 Orientation 与 34675 ICC 由专门管线处理）
+_TIFF_STRUCTURAL_TAGS = frozenset((
+    254, 255, 256, 257, 258, 259, 262, 266, 273, 274, 277, 278, 279,
+    280, 281, 282, 283, 284, 296, 317, 320, 322, 323, 324, 325,
+    338, 339, 530, 531, 532, 34675,
+))
+# 指向子 IFD 偏移的 TIFF 指针标签，复制至新 IFD 时跳过原始偏移量以防损坏指针
+_TIFF_SUBIFD_POINTER_TAGS = frozenset((34665, 34853, 40965))
+
+# WebP 无损压缩 0~9 级映射表，直接对齐 libwebp 官方 WebPConfigLosslessPreset (cwebp -z 0..9)，
+# 保证各级别压缩率与耗时双单调递增，避免旧版 round(lvl*6/9) 产生重复档位及 method 耗时倒挂
+_WEBP_LOSSLESS_PRESETS = (
+    (0, 0),
+    (1, 20),
+    (2, 25),
+    (3, 30),
+    (3, 50),
+    (4, 50),
+    (4, 75),
+    (4, 90),
+    (5, 90),
+    (6, 100),
+)
 
 # 明确区分 16 位整数灰度、32 位整数灰度 (I) 与 32 位浮点灰度 (F)
 _GRAY_16BIT_MODES = frozenset(('I;16', 'I;16B', 'I;16L', 'I;16N'))
@@ -177,6 +202,11 @@ except ImportError:
     ImageOps = None
     ImageChops = None
     PngImagePlugin = None
+
+try:
+    from PIL import TiffImagePlugin
+except Exception:
+    TiffImagePlugin = None
 
 try:
     from PIL import ImageCms
@@ -481,8 +511,8 @@ def rewrite_css_urls(css_text, url_resolver, allow_xml_entities=False):
     for val_start, val_end, raw_url, _quote_tok in scanned:
         new_url = url_resolver(raw_url)
         if new_url != raw_url:
-            if allow_xml_entities and '&' in new_url and '&amp;' not in new_url:
-                new_url = new_url.replace('&', '&amp;')
+            if allow_xml_entities and '&' in new_url:
+                new_url = _RE_BARE_AMP.sub('&amp;', new_url)
             edits.append((val_start, val_end, new_url))
     if not edits:
         return css_text
@@ -521,8 +551,29 @@ def split_url_suffix(url_str):
     return url_str[:split_idx], url_str[split_idx:]
 
 
+def _split_comma_joined_srcset_urls(token):
+    """
+    仅当所有逗号分段均形似独立图片 URL（具备已知图片扩展名或明确路径前缀）时才按逗号拆分；
+    否则遵循 HTML5 srcset 规范将含内部逗号的文件名（如 images/a,b.png）保持为单一 URL。
+    """
+    if ',' not in token or token.lower().startswith('data:'):
+        return [token]
+    parts = [p.strip() for p in token.split(',')]
+    if len(parts) < 2 or any(not p for p in parts):
+        return [token]
+
+    def _looks_like_standalone_url(seg):
+        clean_seg, _ = split_url_suffix(seg)
+        ext = posixpath.splitext(clean_seg.lower())[1]
+        return ext in IMAGE_EXTENSIONS
+
+    if all(_looks_like_standalone_url(p) for p in parts):
+        return parts
+    return [token]
+
+
 def parse_srcset_candidates(srcset_val):
-    """按 HTML5 srcset 语法解析候选项列表，返回 [(url, descriptor), ...]（兼容逗号后无空格）"""
+    """按 HTML5 srcset 语法解析候选项列表，返回 [(url, descriptor), ...]（兼顾含逗号文件名与无空格逗号分隔）"""
     candidates = []
     if not srcset_val:
         return candidates
@@ -543,13 +594,8 @@ def parse_srcset_candidates(srcset_val):
         if url_token.endswith(','):
             clean_url = url_token.rstrip(',')
             if clean_url:
-                if ',' in clean_url and not clean_url.lower().startswith('data:'):
-                    for part in clean_url.split(','):
-                        part = part.strip()
-                        if part:
-                            candidates.append((part, ""))
-                else:
-                    candidates.append((clean_url, ""))
+                for part in _split_comma_joined_srcset_urls(clean_url):
+                    candidates.append((part, ""))
             continue
 
         while i < n and srcset_val[i].isspace():
@@ -573,13 +619,9 @@ def parse_srcset_candidates(srcset_val):
 
         if descriptor:
             candidates.append((url_token, descriptor))
-        elif ',' in url_token and not url_token.lower().startswith('data:'):
-            for part in url_token.split(','):
-                part = part.strip()
-                if part:
-                    candidates.append((part, ""))
         else:
-            candidates.append((url_token, ""))
+            for part in _split_comma_joined_srcset_urls(url_token):
+                candidates.append((part, ""))
 
     return candidates
 
@@ -659,11 +701,19 @@ def get_relative_epub_path(from_file_href, target_book_path):
 
 
 def safe_decode_text(data, strict=False):
-    """安全解析 XML/SVG/HTML/CSS 文本编码（支持 UTF-16/UTF-8 BOM、XML encoding 与 CSS @charset），返回 (decoded_text, is_bytes)"""
+    """安全解析 XML/SVG/HTML/CSS 文本编码（支持 UTF-32/UTF-16/UTF-8 BOM、XML encoding 与 CSS @charset），返回 (decoded_text, is_bytes)"""
     if isinstance(data, str):
         return data, False
     if not isinstance(data, bytes):
         return str(data), False
+
+    # 必须先检测 4 字节 UTF-32 BOM（UTF-32-LE 以 FF FE 00 00 开头，避免被误判为 UTF-16）
+    if data.startswith((b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        try:
+            return data.decode('utf-32'), True
+        except UnicodeDecodeError as e:
+            if strict:
+                raise UnicodeDecodeError(e.encoding, e.object, e.start, e.end, f"UTF-32 文本解码失败: {e.reason}") from e
 
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
         try:
@@ -1166,6 +1216,158 @@ def validate_strict_lossless_compatibility(img, target_fmt):
     )
 
 
+def _detect_webp_encoding(raw_data):
+    """
+    零解码扫描 WebP RIFF Chunk 头，判定码流为有损 ('lossy', VP8 ) 还是无损 ('lossless', VP8L)。
+    用于避免在「高级无损压缩」中将原本的有损 WebP 误重编码为体积暴涨数十倍的无损 WebP。
+    """
+    if not isinstance(raw_data, (bytes, bytearray)) or len(raw_data) < 20:
+        return 'unknown'
+    if raw_data[0:4] != b'RIFF' or raw_data[8:12] != b'WEBP':
+        return 'unknown'
+    n = len(raw_data)
+    pos = 12
+    while pos + 8 <= n:
+        fourcc = raw_data[pos:pos + 4]
+        chunk_size = struct.unpack_from('<I', raw_data, pos + 4)[0]
+        if fourcc == b'VP8 ':
+            return 'lossy'
+        if fourcc == b'VP8L':
+            return 'lossless'
+        step = 8 + chunk_size + (chunk_size & 1)
+        if step <= 8 or pos + step > n:
+            break
+        pos += step
+    return 'unknown'
+
+
+def _compute_scaled_size(cur_w, cur_h, opts):
+    """按缩放参数精确计算目标尺寸 (new_w, new_h)，使用 round() 避免浮点截断误差（如 100 * 0.29 -> 28）"""
+    if not opts.get('do_scale') or cur_w <= 0 or cur_h <= 0:
+        return cur_w, cur_h
+    stype = opts.get('scale_type')
+    if stype == "percent":
+        pct = opts.get('scale_percent', 100)
+        if pct == 100:
+            return cur_w, cur_h
+        factor = pct / 100.0
+        return max(1, int(round(cur_w * factor))), max(1, int(round(cur_h * factor)))
+    if stype == "width":
+        val = opts.get('scale_width', cur_w)
+        if val == cur_w:
+            return cur_w, cur_h
+        return max(1, int(val)), max(1, int(round(cur_h * (val / float(cur_w)))))
+    if stype == "height":
+        val = opts.get('scale_height', cur_h)
+        if val == cur_h:
+            return cur_w, cur_h
+        return max(1, int(round(cur_w * (val / float(cur_h))))), max(1, int(val))
+    return cur_w, cur_h
+
+
+def _tiff_has_privacy_metadata(img_obj):
+    """判定 TIFF 是否包含除结构性 IFD 标签外的描述/隐私元数据，避免干净 TIFF 在 strip_meta=True 时被无意义重编码"""
+    tag_v2 = getattr(img_obj, 'tag_v2', None)
+    if tag_v2:
+        for tag_id in tag_v2:
+            if tag_id not in _TIFF_STRUCTURAL_TAGS:
+                return True
+        return False
+    if hasattr(img_obj, 'getexif'):
+        try:
+            exif_obj = img_obj.getexif()
+            if exif_obj:
+                for tag_id in exif_obj:
+                    if tag_id not in _TIFF_STRUCTURAL_TAGS:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _extract_tiff_metadata(img_obj):
+    """在图像变换前提取 TIFF 非结构性描述/元数据标签，构造 ImageFileDirectory_v2 供 strip_meta=False 时回写"""
+    if TiffImagePlugin is None or img_obj is None:
+        return None
+    tag_v2 = getattr(img_obj, 'tag_v2', None)
+    if not tag_v2:
+        return None
+    skip_tags = _TIFF_STRUCTURAL_TAGS | _TIFF_SUBIFD_POINTER_TAGS
+    out_ifd = TiffImagePlugin.ImageFileDirectory_v2()
+    has_any = False
+    for tag_id, val in tag_v2.items():
+        if tag_id in skip_tags or val is None:
+            continue
+        try:
+            out_ifd[tag_id] = val
+            has_any = True
+        except Exception:
+            pass
+    return out_ifd if has_any else None
+
+
+def _optimize_quantized_png_palette(pil_img, source_was_opaque=False):
+    """
+    压缩量化后 8 位调色板 PNG 的 PLTE / tRNS 开销（像素级 100% 等价）：
+    - 裁剪尾端未使用的调色板项（自动触发 PNG 1/2/4-bit 位打包）；
+    - 将 RGBA 调色板拆分为紧凑 RGB 调色板 + 最小化 tRNS（剔除尾端全不透明 0xFF 字节）；
+    - 若原图或全部已用索引均不透明，彻底移除多余的 256 字节 tRNS 块，避免体积膨胀与误判透明图。
+    """
+    if pil_img is None or pil_img.mode != 'P':
+        return pil_img
+    extrema = pil_img.getextrema()
+    if not extrema or not isinstance(extrema, tuple):
+        return pil_img
+    max_idx = extrema[1]
+    if not isinstance(max_idx, int) or max_idx < 0:
+        return pil_img
+    n_used = min(256, max_idx + 1)
+
+    pal = getattr(pil_img, 'palette', None)
+    pal_mode = getattr(pal, 'mode', 'RGB') if pal is not None else 'RGB'
+
+    if pal_mode == 'RGBA':
+        raw_rgba = None
+        try:
+            raw_rgba = pil_img.getpalette('RGBA')
+        except TypeError:
+            if pal is not None and hasattr(pal, 'tobytes'):
+                raw_rgba = list(pal.tobytes())
+        if not raw_rgba or len(raw_rgba) < n_used * 4:
+            return pil_img
+        rgb_pal = bytearray(n_used * 3)
+        trns = bytearray(n_used)
+        for idx in range(n_used):
+            base4 = idx * 4
+            base3 = idx * 3
+            rgb_pal[base3:base3 + 3] = raw_rgba[base4:base4 + 3]
+            trns[idx] = raw_rgba[base4 + 3]
+        out_p = pil_img.copy()
+        out_p.putpalette(bytes(rgb_pal), rawmode='RGB')
+        trimmed_trns = b"" if source_was_opaque else bytes(trns).rstrip(b'\xff')
+        if trimmed_trns:
+            out_p.info['transparency'] = trimmed_trns
+        else:
+            out_p.info.pop('transparency', None)
+        return out_p
+
+    raw_rgb = pil_img.getpalette()
+    out_p = pil_img.copy()
+    if raw_rgb and len(raw_rgb) > n_used * 3:
+        out_p.putpalette(bytes(raw_rgb[:n_used * 3]), rawmode='RGB')
+    if source_was_opaque:
+        out_p.info.pop('transparency', None)
+    elif 'transparency' in out_p.info:
+        trns_val = out_p.info.get('transparency')
+        if isinstance(trns_val, (bytes, bytearray)):
+            trimmed_trns = bytes(trns_val[:n_used]).rstrip(b'\xff')
+            if trimmed_trns:
+                out_p.info['transparency'] = trimmed_trns
+            else:
+                out_p.info.pop('transparency', None)
+    return out_p
+
+
 def should_reencode_image(img_info, opts, img_obj, raw_data=None):
     """在不触发完整像素解码的前提下判定图片是否需要重新编码"""
     orig_fmt = (img_obj.format or img_info['format']).upper()
@@ -1193,17 +1395,11 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
     rot = img_info.get('rotate', 0) % 360
     scale_changes = False
     if opts.get('do_scale'):
-        stype = opts.get('scale_type')
         cur_w, cur_h = img_obj.size
         if (rot in (90, 270)) ^ exif_swaps_wh:
             cur_w, cur_h = cur_h, cur_w
-
-        if stype == "percent" and opts.get('scale_percent') != 100:
-            scale_changes = True
-        elif stype == "width" and opts.get('scale_width') != cur_w:
-            scale_changes = True
-        elif stype == "height" and opts.get('scale_height') != cur_h:
-            scale_changes = True
+        new_w, new_h = _compute_scaled_size(cur_w, cur_h, opts)
+        scale_changes = (new_w, new_h) != (cur_w, cur_h)
 
     # 若未启用任何像素修改或元数据清理操作（例如仅执行批量重命名），保持原图字节不动，避免对含 EXIF 方向或 CMYK 的图片静默有损重编码
     has_pixel_or_meta_op = bool(
@@ -1218,17 +1414,18 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
     if not has_pixel_or_meta_op:
         return False, target_fmt
 
-    # 仅开启“高级无损压缩”（非格式转换）时，若 JPEG 未要求缩放/旋转/去元数据，直接跳过而不因 CMYK/EXIF 方向强行重编码
+    # 仅开启“高级无损压缩”（非格式转换）时，若 JPEG 或原本为有损编码的 WebP 未要求缩放/旋转/去元数据，直接跳过防体积暴涨
     if (
         opts.get('do_lossless')
         and not opts.get('do_conv')
-        and orig_fmt == 'JPEG'
-        and target_fmt == 'JPEG'
         and rot == 0
         and not scale_changes
         and not opts.get('strip_meta')
     ):
-        return False, target_fmt
+        if orig_fmt == 'JPEG' and target_fmt == 'JPEG':
+            return False, target_fmt
+        if orig_fmt == 'WEBP' and target_fmt == 'WEBP' and _detect_webp_encoding(raw_data) == 'lossy':
+            return False, target_fmt
 
     if img_obj.mode == 'CMYK':
         return True, target_fmt
@@ -1242,11 +1439,14 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
     if scale_changes:
         return True, target_fmt
 
-    if opts.get('do_depth') and target_fmt == 'PNG' and img_obj.mode not in ('P', '1'):
+    if opts.get('do_depth') and target_fmt == 'PNG' and img_obj.mode not in ('P', '1', 'L'):
         return True, target_fmt
 
     def _has_any_metadata():
-        if exif_obj:
+        if orig_fmt == 'TIFF':
+            if _tiff_has_privacy_metadata(img_obj):
+                return True
+        elif exif_obj:
             return True
         if getattr(img_obj, 'text', None):
             return True
@@ -1301,7 +1501,7 @@ def _downscale_high_bit_gray_to_l(img):
     if img.mode in _GRAY_32BIT_MODES:
         lo, hi = img.getextrema()
         if isinstance(lo, float) and (not math.isfinite(lo) or not math.isfinite(hi)):
-            pixels = list(img.getdata())
+            pixels = list(img.get_flattened_data() if hasattr(img, 'get_flattened_data') else img.getdata())
             finite_vals = [v for v in pixels if math.isfinite(v)]
             if finite_vals:
                 f_lo = min(finite_vals)
@@ -1334,9 +1534,66 @@ def _downscale_high_bit_gray_to_l(img):
 
 
 def is_near_grayscale(img, tolerance=8):
-    """快速检测图像是否为黑白或近灰度图像（任意像素色差超过容差即视为彩色）"""
+    """
+    快速检测图像是否为黑白或近灰度图像（任意像素色差超过容差即视为彩色）：
+    1. 调色板 (P) 模式直接检查实际使用的至多 256 个调色板项，O(256) 避免整图展开；
+    2. 大尺寸真彩图先执行 NEAREST 采样预检（采样像素均取自原图真实像素，零假阳性/零假阴性），
+       彩色图可毫秒级快速拒绝，仅疑似灰度图再执行全分辨率精确校验。
+    """
     if ImageChops is None or img is None or img.mode in ('L', 'LA', '1', 'F') or img.mode in _HIGH_BIT_GRAY_MODES:
         return False
+
+    if img.mode == 'P':
+        pal = getattr(img, 'palette', None)
+        pal_mode = getattr(pal, 'mode', 'RGB') if pal is not None else 'RGB'
+        if pal_mode in ('RGB', 'RGBA'):
+            raw_pal = None
+            stride = 3
+            if pal_mode == 'RGBA':
+                stride = 4
+                try:
+                    raw_pal = img.getpalette('RGBA')
+                except TypeError:
+                    if pal is not None and hasattr(pal, 'tobytes'):
+                        raw_pal = list(pal.tobytes())
+            else:
+                raw_pal = img.getpalette()
+            if raw_pal:
+                n_pal = min(256, len(raw_pal) // stride)
+                colorful_indices = [
+                    idx for idx in range(n_pal)
+                    if abs(raw_pal[idx * stride] - raw_pal[idx * stride + 1]) > tolerance
+                    or abs(raw_pal[idx * stride] - raw_pal[idx * stride + 2]) > tolerance
+                ]
+                if not colorful_indices:
+                    # 调色板全部条目均为灰度色（越界索引在转 RGB 时亦映射为纯黑），零像素扫描直通
+                    return True
+                w_p, h_p = img.size
+                if w_p * h_p > 65536:
+                    res_obj = getattr(Image, 'Resampling', Image)
+                    nearest_filter = getattr(res_obj, 'NEAREST', getattr(Image, 'NEAREST', 0))
+                    sample_hist = img.resize((min(w_p, 128), min(h_p, 128)), nearest_filter).histogram()
+                    for idx in colorful_indices:
+                        if idx < len(sample_hist) and sample_hist[idx] > 0:
+                            return False
+                hist = img.histogram()
+                for idx in colorful_indices:
+                    if idx < len(hist) and hist[idx] > 0:
+                        return False
+                return True
+
+    w, h = img.size
+    if w * h > 65536 and img.mode in ('RGB', 'RGBA', 'RGBX'):
+        res_obj = getattr(Image, 'Resampling', Image)
+        nearest_filter = getattr(res_obj, 'NEAREST', getattr(Image, 'NEAREST', 0))
+        sample = img.resize((min(w, 128), min(h, 128)), nearest_filter)
+        sample_rgb = sample.convert('RGB') if sample.mode != 'RGB' else sample
+        sr, sg, sb = sample_rgb.split()
+        if ImageChops.difference(sr, sg).getextrema()[1] > tolerance:
+            return False
+        if ImageChops.difference(sr, sb).getextrema()[1] > tolerance:
+            return False
+
     rgb = img.convert('RGB') if img.mode != 'RGB' else img
     r, g, b = rgb.split()
     if ImageChops.difference(r, g).getextrema()[1] > tolerance:
@@ -1382,12 +1639,12 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
         orig_icc = img.info.get('icc_profile')
         orig_tiff_compression = img.info.get('compression') if orig_fmt == 'TIFF' else None
         preserved_pnginfo = _extract_png_text_info(img) if (not opts.get('strip_meta') and target_fmt == 'PNG') else None
+        preserved_tiffinfo = _extract_tiff_metadata(img) if (not opts.get('strip_meta') and orig_fmt == 'TIFF' and target_fmt == 'TIFF') else None
 
         # 在图像变换前快照 DPI / JFIF 密度、PNG 色彩解释块及结构性显示元数据
         orig_dpi = img.info.get('dpi')
         orig_jfif_unit = img.info.get('jfif_unit')
         orig_jfif_density = img.info.get('jfif_density')
-        orig_jfif_version = img.info.get('jfif_version')
         orig_progressive = bool(img.info.get('progressive') or img.info.get('progression'))
         orig_png_gamma = img.info.get('gamma') if orig_fmt == 'PNG' else None
         orig_png_srgb = img.info.get('srgb') if orig_fmt == 'PNG' else None
@@ -1409,14 +1666,9 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
         rot_angle = img_info.get('rotate', 0) % 360
         scale_changes_size = False
         if opts.get('do_scale'):
-            stype = opts.get('scale_type')
             eff_w, eff_h = (orig_h, orig_w) if ((rot_angle in (90, 270)) ^ exif_swaps_wh) else (orig_w, orig_h)
-            if stype == "percent" and opts.get('scale_percent') != 100:
-                scale_changes_size = True
-            elif stype == "width" and opts.get('scale_width') != eff_w:
-                scale_changes_size = True
-            elif stype == "height" and opts.get('scale_height') != eff_h:
-                scale_changes_size = True
+            scaled_w, scaled_h = _compute_scaled_size(eff_w, eff_h, opts)
+            scale_changes_size = (scaled_w, scaled_h) != (eff_w, eff_h)
 
         is_conv_lossless = bool(opts.get('do_conv') and opts.get('conv_type') == 'lossless')
         # 非显式格式转换时，高级无损压缩面板仅作用于无损格式（PNG/WEBP/TIFF），不因混合列表中的 JPEG 缩放/旋转/去元数据而中止整批任务
@@ -1501,21 +1753,7 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
         cur_w, cur_h = img.size
 
         if opts.get('do_scale'):
-            stype = opts.get('scale_type')
-            new_w, new_h = cur_w, cur_h
-
-            if stype == "percent":
-                factor = opts.get('scale_percent') / 100.0
-                new_w = max(1, int(cur_w * factor))
-                new_h = max(1, int(cur_h * factor))
-            elif stype == "width" and cur_w > 0:
-                val = opts.get('scale_width')
-                new_w = val
-                new_h = max(1, int(cur_h * (val / cur_w)))
-            elif stype == "height" and cur_h > 0:
-                val = opts.get('scale_height')
-                new_h = val
-                new_w = max(1, int(cur_w * (val / cur_h)))
+            new_w, new_h = _compute_scaled_size(cur_w, cur_h, opts)
 
             if new_w * new_h > MAX_PIXELS:
                 raise ValueError(f"缩放后尺寸超出安全上限 ({new_w}×{new_h} > {MAX_PIXELS} 像素)")
@@ -1556,7 +1794,7 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                         exif.clear()
                 except Exception:
                     pass
-            if target_fmt in ('JPEG', 'WEBP', 'TIFF'):
+            if target_fmt in ('JPEG', 'WEBP'):
                 save_kwargs['exif'] = b""
             # 仅在未携带原 ICC 或已成功烘焙至 sRGB 时剥离 ICC；严格无损或烘焙失败时保留原 ICC
             if not is_strict_lossless and not icc_bake_failed and target_fmt in ('JPEG', 'WEBP'):
@@ -1634,7 +1872,7 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 if target_fmt == 'JPEG':
                     img = img.convert('L')
                     converted_to_gray = True
-                elif img.mode in ('RGBA', 'LA', 'PA') or ('transparency' in img.info):
+                elif _image_has_transparency(img):
                     rgba_tmp = img.convert('RGBA') if img.mode != 'RGBA' else img
                     alpha = rgba_tmp.getchannel('A')
                     if alpha.getextrema()[0] == 255:
@@ -1656,17 +1894,20 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             elif only_for_grayscale:
                 return None, target_fmt, 'skipped_no_change'
 
-        if opts.get('do_depth') and target_fmt == 'PNG' and img.mode not in ('P', '1'):
+        if opts.get('do_depth') and target_fmt == 'PNG' and img.mode not in ('P', '1', 'L'):
             if orig_icc and not icc_baked_to_srgb and was_gray_mode:
                 _try_bake_icc()
             if img.mode in _HIGH_BIT_GRAY_MODES:
                 img = _downscale_high_bit_gray_to_l(img)
 
+            source_was_opaque = not _image_has_transparency(img)
+
             def _fallback_quantize_png(pil_img):
-                if pil_img.mode in ('RGBA', 'LA', 'PA') or ('transparency' in pil_img.info):
+                if _image_has_transparency(pil_img):
                     fastoctree = getattr(getattr(Image, 'Quantize', Image), 'FASTOCTREE', 2)
                     return pil_img.convert('RGBA').quantize(colors=256, method=fastoctree)
-                return pil_img.convert('P', palette=Image.ADAPTIVE, colors=256)
+                adaptive_pal = getattr(getattr(Image, 'Palette', Image), 'ADAPTIVE', 1)
+                return pil_img.convert('P', palette=adaptive_pal, colors=256)
 
             if HAS_IMAGEQUANT and imagequant is not None:
                 try:
@@ -1677,6 +1918,8 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                     img = _fallback_quantize_png(img)
             else:
                 img = _fallback_quantize_png(img)
+
+            img = _optimize_quantized_png_palette(img, source_was_opaque=source_was_opaque)
 
         if opts.get('do_conv') and opts.get('conv_type') == 'quality':
             if target_fmt in ('JPEG', 'WEBP'):
@@ -1705,7 +1948,10 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                     save_kwargs['exact'] = True
                 elif warnings_out is not None and 'webp_exact_fallback' not in warnings_out:
                     warnings_out.append('webp_exact_fallback')
-                save_kwargs['method'] = max(0, min(6, lvl))
+                lvl_idx = max(0, min(9, int(lvl)))
+                webp_method, webp_effort_qlty = _WEBP_LOSSLESS_PRESETS[lvl_idx]
+                save_kwargs['method'] = webp_method
+                save_kwargs['quality'] = webp_effort_qlty
 
         # 未显式指定质量/无损参数时（如仅旋转、仅缩放或无法无损剥离元数据而回退有损重编码）
         if target_fmt == 'JPEG' and 'quality' not in save_kwargs:
@@ -1781,7 +2027,10 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
 
         pending_jfif_patch = None
         if not opts.get('strip_meta'):
-            if preserved_exif and target_fmt in ('JPEG', 'WEBP', 'PNG', 'TIFF'):
+            if target_fmt == 'TIFF':
+                if preserved_tiffinfo:
+                    save_kwargs['tiffinfo'] = preserved_tiffinfo
+            elif preserved_exif and target_fmt in ('JPEG', 'WEBP', 'PNG'):
                 save_kwargs['exif'] = preserved_exif
 
             # 保留 DPI / JFIF 密度（含无单位密度比例 jfif_unit=0 与厘米密度 jfif_unit=2）及结构性显示元数据
@@ -1841,13 +2090,21 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
         if pending_jfif_patch is not None and target_fmt == 'JPEG':
             new_data = _patch_jpeg_jfif_density(new_data, pending_jfif_patch[0], pending_jfif_patch[1])
 
-        # 防压缩体积膨胀保护（仅质量压缩开启时生效；若勾选去元数据则无需防护，强制输出清理后数据）
+        # 防压缩体积膨胀保护：
+        # 1) 质量压缩开启 keep_smaller 时；
+        # 2) 高级无损压缩（含位深压缩）在不改变格式/尺寸/旋转/去元数据且无方向/CMYK纠偏时，
+        #    若重编码后体积不小于原图（例如原图已由 oxipng/zopfli 极限压缩或量化后反而变大），直接保留原图。
+        should_protect_qlty = bool(opts.get('do_qlty') and opts.get('keep_smaller'))
+        should_protect_lossless = bool(
+            opts.get('do_lossless')
+            and not exif_rot_needed
+            and not cmyk_converted_to_rgb
+        )
         if (
-            opts.get('do_qlty')
-            and opts.get('keep_smaller')
+            (should_protect_qlty or should_protect_lossless)
             and not opts.get('strip_meta')
             and not opts.get('do_conv')
-            and not opts.get('do_scale')
+            and not scale_changes_size
             and rot_angle == 0
             and len(new_data) >= len(raw_data)
         ):
@@ -2238,7 +2495,7 @@ class CompressApp:
             'scale_percent': _to_int(self.sp_scale_percent.get(), 50),
             'scale_width': _to_int(self.sp_scale_width.get(), 800),
             'scale_height': _to_int(self.sp_scale_height.get(), 800),
-            'depth_cmp': self.var_colordepth_cmp.get() if HAS_IMAGEQUANT else False,
+            'depth_cmp': self.var_colordepth_cmp.get(),
             'lossless_lvl': f"{_to_int(self.combo_adv_lossless.get(), 2)}级",
             'strip_meta': self.var_strip_meta.get(),
             'batch_rename': self.var_batch_rename.get(),
@@ -2728,27 +2985,17 @@ class CompressApp:
         self.combo_adv_lossless.set(self.prefs.get('lossless_lvl', '2级'))
         self.combo_adv_lossless.grid(row=0, column=1, sticky=tk.E, padx=(5, 0))
 
-        initial_depth_val = self.prefs.get('depth_cmp', False) if HAS_IMAGEQUANT else False
+        initial_depth_val = bool(self.prefs.get('depth_cmp', False))
         self.var_colordepth_cmp = tk.BooleanVar(value=initial_depth_val)
 
+        depth_label = "附加位深压缩 (PNG转8位)" if HAS_IMAGEQUANT else "附加位深压缩 (PNG转8位·内置降级)"
         self.chk_depth_cmp = ttk.Checkbutton(
             inner_adv,
-            text="附加位深压缩 (PNG转8位)",
+            text=depth_label,
             variable=self.var_colordepth_cmp,
             command=self.update_states
         )
         self.chk_depth_cmp.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(8, 2))
-
-        if not HAS_IMAGEQUANT:
-            strike_font = tkfont.Font(family=self.os_font, size=10, overstrike=1)
-            self.style.configure("Strikethrough.TCheckbutton", font=strike_font)
-            self.style.map(
-                "Strikethrough.TCheckbutton",
-                font=[('disabled', strike_font), ('!disabled', strike_font)],
-                foreground=[('disabled', self.theme['strike_fg']), ('!disabled', self.theme['strike_fg'])]
-            )
-            self.chk_depth_cmp.config(style="Strikethrough.TCheckbutton", state=tk.DISABLED)
-            self.var_colordepth_cmp.set(False)
 
         # 5. 隐私与清理（独立功能组：折叠即整体关闭，展开按勾选生效）
         inner_meta = self._create_collapsible(options_frame, "隐私与清理", "panel_meta", mode_group=None)
@@ -2777,9 +3024,6 @@ class CompressApp:
 
         for widget in self._managed_widgets:
             try:
-                if widget == self.chk_depth_cmp and not HAS_IMAGEQUANT:
-                    widget.config(state=tk.DISABLED)
-                    continue
                 if isinstance(widget, ttk.Combobox):
                     widget.config(state="readonly" if enabled else "disabled")
                 elif isinstance(widget, ttk.Spinbox):
@@ -2836,10 +3080,6 @@ class CompressApp:
             self.sp_scale_percent.config(state="disabled")
             self.sp_scale_width.config(state="disabled")
             self.sp_scale_height.config(state="disabled")
-
-        if not HAS_IMAGEQUANT:
-            self.var_colordepth_cmp.set(False)
-            self.chk_depth_cmp.config(state=tk.DISABLED)
 
         self.check_run_state()
 
@@ -3043,7 +3283,7 @@ class CompressApp:
             'scale_width': scale_width,
             'scale_height': scale_height,
 
-            'do_depth': (do_adv and self.var_colordepth_cmp.get()) if HAS_IMAGEQUANT else False,
+            'do_depth': bool(do_adv and self.var_colordepth_cmp.get()),
             'do_lossless': do_adv,
             'lossless_level': adv_lossless_lvl,
 
@@ -4806,9 +5046,14 @@ class CompressApp:
             if not parsed:
                 return srcset_val
             new_candidates = []
+            changed = False
             for raw_url, desc in parsed:
                 updated_url = _resolve_new_url(raw_url, current_file_href)
+                if updated_url != raw_url:
+                    changed = True
                 new_candidates.append(f"{updated_url} {desc}" if desc else updated_url)
+            if not changed:
+                return srcset_val
             return ', '.join(new_candidates)
 
         def _rewrite_tag_refs(tag_text, current_file_href):
