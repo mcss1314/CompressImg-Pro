@@ -2671,7 +2671,7 @@ class CompressApp:
                 'strike_fg': '#888888',
             }
 
-        self.root.title("CompressImg-Pro V1.1.7")
+        self.root.title("CompressImg-Pro V1.1.8")
         self.root.geometry("1200x800")
         self.root.minsize(1140, 750)
         try:
