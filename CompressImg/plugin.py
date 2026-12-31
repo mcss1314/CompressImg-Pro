@@ -3,6 +3,7 @@
 
 import os
 import sys
+import time
 import queue
 import threading
 import traceback
@@ -11,6 +12,7 @@ import re
 import html
 import posixpath
 import tempfile
+import uuid
 import atexit
 import inspect
 import math
@@ -26,11 +28,16 @@ _VENDOR_DIR = _PLUGIN_DIR / "vendor"
 MAX_PIXELS = 100_000_000  # 100 Megapixels 上限阈值
 MAX_WORKERS = 8  # 最大并发处理线程数上限，防止多核机器批量处理大图时内存溢出
 MAX_INFLIGHT_MEM_BYTES = 256 * 1024 * 1024  # 在途并发任务估算解码内存预算（256 MB）
+MAX_RESULTS_PER_TICK = 10  # GUI 主线程单次 check_queue 最多消费结果数，防止大图批处理阻塞界面
+CHECK_QUEUE_TIME_BUDGET_S = 0.025  # GUI 主线程单次 check_queue 时间预算（25 ms）
+INIT_LOAD_TIME_BUDGET_S = 0.014  # 启动异步加载单帧时间预算（14 ms，兼顾小图秒开与大图不掉帧）
+FILL_EXECUTOR_TIME_BUDGET_S = 0.015  # 主线程派发读图单帧时间预算（15 ms，确保中断按钮即时响应）
+_EXIF_ORIENT_FORMATS = frozenset(('JPEG', 'JPG', 'TIFF', 'TIF', 'WEBP', 'PNG'))
 SMALL_FILE_THRESHOLD_BYTES = 50 * 1024  # 小文件过滤阈值（50 KB）
 _DLL_DIR_HANDLES = []  # 保留 Windows os.add_dll_directory 返回的句柄，防止被 GC 回收导致 DLL 搜索路径失效
 
 
-def _get_plugin_version(default="1.1.8"):
+def _get_plugin_version(default="1.1.9"):
     """从同目录 plugin.xml 动态读取插件版本号，避免代码与配置版本号脱节"""
     xml_path = _PLUGIN_DIR / "plugin.xml"
     try:
@@ -67,11 +74,18 @@ def setup_environment():
     if sys.platform == 'win32' and hasattr(os, 'add_dll_directory'):
         try:
             _DLL_DIR_HANDLES.append(os.add_dll_directory(vendor_path))
-            for item in _VENDOR_DIR.iterdir():
-                if item.is_dir() and (item.name.endswith('.libs') or item.name == 'imagequant'):
-                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(item)))
         except Exception:
             pass
+        try:
+            vendor_items = list(_VENDOR_DIR.iterdir())
+        except Exception:
+            vendor_items = []
+        for item in vendor_items:
+            if item.is_dir() and (item.name.endswith('.libs') or item.name == 'imagequant'):
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(item)))
+                except Exception:
+                    pass
 
 
 setup_environment()
@@ -85,14 +99,16 @@ _TAG_ATTR_BODY = r'(?:[^<>"\']|"[^"]*"|\'[^\']*\')*'
 _RE_META_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?meta(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
 _RE_TAG_OPEN = re.compile(r'^<[a-zA-Z0-9_:-]+')
 _RE_TAG_ATTR_NEXT = re.compile(
-    r'(\s*)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:(\s*=\s*)(?:(["\'])(.*?)\4|([^\s"\'=<>`/]+)))?',
+    r'(\s*)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:(\s*=\s*)(?:(["\'])(.*?)\4|((?:[^\s"\'=<>`/]|/(?!>))+)))?',
     re.DOTALL
 )
 _RE_TAG_CLOSE = re.compile(r'^\s*/?>$')
 # 用于重命名顺序统计的媒体标签（兼容 svg:image / xhtml:img 等 XML 命名空间前缀）
-_RE_MEDIA_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?(?:img|image|source)(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
+_RE_MEDIA_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?(?:img|image|feimage|source|video|object|embed|input)(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
+_RE_MEDIA_TAG_NAME = re.compile(r'^<(?:[a-zA-Z0-9_-]+:)?(?:img|image|feimage|source|video|object|embed|input)(?=[\s/>])', re.IGNORECASE)
 # 用于引用重写的所有可能指向图片资源的标签（含 <a href="..."> 图片超链接、<video poster="...">、<object data="...">、<link href="..."> 及命名空间前缀）
 _RE_REF_TAG = re.compile(rf'<(?:[a-zA-Z0-9_-]+:)?(?:img|image|feimage|source|a|video|object|link|embed|input)(?=[\s/>]){_TAG_ATTR_BODY}>', re.IGNORECASE | re.DOTALL)
+_RE_REF_TAG_NAME = re.compile(r'^<(?:[a-zA-Z0-9_-]+:)?(?:img|image|feimage|source|a|video|object|link|embed|input)(?=[\s/>])', re.IGNORECASE)
 _RE_IMG_REF_ATTR_NAME = re.compile(r'^(?:src|(?:[a-zA-Z0-9_-]+:)?href|poster|data)$', re.IGNORECASE)
 # 可包含 CSS url(...) 引用的 SVG 表现属性（结合 CSS 词法扫描器提取/重写，避免误改普通文字属性）
 _SVG_URL_ATTR_NAMES = frozenset((
@@ -100,16 +116,6 @@ _SVG_URL_ATTR_NAMES = frozenset((
     'marker-start', 'marker-mid', 'marker-end', 'marker',
     'cursor', 'shape-outside',
 ))
-# HTML/SVG 顶层词法扫描：区分注释、CDATA、style/script 块与普通开始标签，避免改动正文文本与注释
-_NON_SELF_CLOSING_ATTR_BODY = r'(?:[^<>"\'/]|"[^"]*"|\'[^\']*\'|/(?!>))*'
-_RE_HTML_TOKEN = re.compile(
-    r'(?P<comment><!--.*?-->)'
-    r'|(?P<cdata><!\[CDATA\[.*?\]\]>)'
-    r'|(?P<style><(?P<stag>(?:[a-zA-Z0-9_-]+:)?style)(?=[\s>])' + _NON_SELF_CLOSING_ATTR_BODY + r'>)(?P<style_body>.*?)(?P<style_end></(?P=stag)\s*>)'
-    r'|(?P<script><(?P<sctag>(?:[a-zA-Z0-9_-]+:)?script)(?=[\s>])' + _NON_SELF_CLOSING_ATTR_BODY + r'>.*?</(?P=sctag)\s*>)'
-    r'|(?P<tag><[a-zA-Z][a-zA-Z0-9_:-]*(?=[\s/>])' + _TAG_ATTR_BODY + r'>)',
-    re.IGNORECASE | re.DOTALL
-)
 _RE_TAG_NAME_PREFIX = re.compile(r'([a-zA-Z][a-zA-Z0-9_:-]*)(?=[\s/>])')
 _RE_STYLE_OR_SCRIPT_TAG = re.compile(r'^(?:[a-zA-Z0-9_-]+:)?(style|script)$', re.IGNORECASE)
 _END_TAG_RE_CACHE = {}
@@ -130,7 +136,7 @@ _STRUCTURAL_INFO_KEYS = frozenset((
     'transparency', 'duration', 'loop', 'background', 'version', 'extension',
     'jfif', 'jfif_version', 'jfif_unit', 'jfif_density', 'dpi', 'resolution', 'aspect',
     'progressive', 'progression', 'interlace', 'compression', 'bitdepth', 'planes',
-    'gamma', 'srgb', 'chromaticity',
+    'gamma', 'srgb', 'chromaticity', 'adobe', 'adobe_transform', 'sizes',
 ))
 
 # TIFF 6.0 结构性 IFD 标签（非隐私元数据；274 Orientation 与 34675 ICC 由专门管线处理）
@@ -215,18 +221,36 @@ class _DummyUnidentifiedImageError(Exception):
     pass
 
 
-try:
-    import PIL
-    from PIL import Image, ImageTk, UnidentifiedImageError, ImageOps, ImageChops, PngImagePlugin
-    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
-except ImportError:
-    PIL = None
-    Image = None
-    ImageTk = None
-    UnidentifiedImageError = _DummyUnidentifiedImageError
-    ImageOps = None
-    ImageChops = None
-    PngImagePlugin = None
+def _import_pillow_with_fallback():
+    """优先加载运行环境/vendor 中的 Pillow；若 vendor 二进制 ABI 不兼容则自动剥离 vendor 回退系统/Sigil 内置 Pillow"""
+    try:
+        import PIL as _pil
+        from PIL import Image as _Image, ImageTk as _ImageTk, UnidentifiedImageError as _UIE
+        from PIL import ImageOps as _ImageOps, ImageChops as _ImageChops, PngImagePlugin as _PngImagePlugin, ImageFile as _ImageFile
+        _Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+        _ImageFile.MAXBLOCK = max(getattr(_ImageFile, 'MAXBLOCK', 65536), 4 * 1024 * 1024)
+        return _pil, _Image, _ImageTk, _UIE, _ImageOps, _ImageChops, _PngImagePlugin
+    except ImportError:
+        vendor_path = str(_VENDOR_DIR)
+        if vendor_path in sys.path:
+            removed_indices = [i for i, p in enumerate(sys.path) if p == vendor_path]
+            for i in reversed(removed_indices):
+                sys.path.pop(i)
+            for mod_name in [k for k in list(sys.modules) if k == 'PIL' or k.startswith('PIL.')]:
+                sys.modules.pop(mod_name, None)
+            try:
+                import PIL as _pil
+                from PIL import Image as _Image, ImageTk as _ImageTk, UnidentifiedImageError as _UIE
+                from PIL import ImageOps as _ImageOps, ImageChops as _ImageChops, PngImagePlugin as _PngImagePlugin, ImageFile as _ImageFile
+                _Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+                _ImageFile.MAXBLOCK = max(getattr(_ImageFile, 'MAXBLOCK', 65536), 4 * 1024 * 1024)
+                return _pil, _Image, _ImageTk, _UIE, _ImageOps, _ImageChops, _PngImagePlugin
+            except ImportError:
+                sys.path.insert(0, vendor_path)
+        return None, None, None, _DummyUnidentifiedImageError, None, None, None
+
+
+PIL, Image, ImageTk, UnidentifiedImageError, ImageOps, ImageChops, PngImagePlugin = _import_pillow_with_fallback()
 
 try:
     from PIL import TiffImagePlugin
@@ -253,6 +277,45 @@ def _get_srgb_profile():
         except Exception:
             return None
     return profile
+
+
+def _get_lab_profile():
+    """为当前线程懒加载独立的 CIELAB Profile，用于安全转换 LAB 色彩空间图像"""
+    if ImageCms is None:
+        return None
+    profile = getattr(_TLS, 'lab_profile', None)
+    if profile is None:
+        try:
+            profile = ImageCms.createProfile('LAB')
+            _TLS.lab_profile = profile
+        except Exception:
+            return None
+    return profile
+
+
+def _get_icc_color_space(icc_bytes):
+    """解析 ICC Profile 的色彩空间标识（如 'RGB' / 'GRAY' / 'CMYK' / 'LAB'），无法解析时返回空串"""
+    if not icc_bytes or ImageCms is None:
+        return ''
+    try:
+        prof = ImageCms.ImageCmsProfile(BytesIO(icc_bytes))
+        return (getattr(prof.profile, 'xcolor_space', '') or '').strip().upper()
+    except Exception:
+        return ''
+
+
+def convert_lab_to_rgb(img):
+    """将 CIELAB 色彩空间图像安全转换为 sRGB RGB（Pillow 原生 convert('RGB') 不支持 LAB）"""
+    if img is None or img.mode != 'LAB':
+        return img
+    srgb_profile = _get_srgb_profile()
+    lab_profile = _get_lab_profile()
+    if ImageCms is not None and srgb_profile is not None and lab_profile is not None:
+        try:
+            return ImageCms.profileToProfile(img, lab_profile, srgb_profile, outputMode='RGB')
+        except Exception:
+            pass
+    return img
 
 HAS_IMAGEQUANT = False
 imagequant = None
@@ -329,7 +392,7 @@ def iter_html_tokens(text):
     pos = 0
     no_comment_end = False
     no_cdata_end = False
-    no_quote_chars = set()
+    no_quote_from = {}
     no_end_tags = set()
 
     while pos < n:
@@ -372,6 +435,7 @@ def iter_html_tokens(text):
         gt = -1
         hit_unclosed_lt = -1
         aborted_quote = False
+        expect_attr_val = False
 
         while k < n:
             ch = text[k]
@@ -381,17 +445,30 @@ def iter_html_tokens(text):
             if ch == '<':
                 hit_unclosed_lt = k
                 break
-            if ch == '"' or ch == "'":
-                if ch in no_quote_chars:
-                    aborted_quote = True
-                    break
-                q_end = text.find(ch, k + 1)
-                if q_end == -1:
-                    no_quote_chars.add(ch)
-                    aborted_quote = True
-                    break
-                k = q_end + 1
+            if ch == '=':
+                expect_attr_val = True
+                k += 1
                 continue
+            if ch in (' ', '\t', '\n', '\r', '\f'):
+                k += 1
+                continue
+            if ch == '"' or ch == "'":
+                if expect_attr_val:
+                    if k >= no_quote_from.get(ch, n):
+                        aborted_quote = True
+                        break
+                    q_end = text.find(ch, k + 1)
+                    if q_end == -1:
+                        if k < no_quote_from.get(ch, n):
+                            no_quote_from[ch] = k
+                        aborted_quote = True
+                        break
+                    k = q_end + 1
+                    expect_attr_val = False
+                    continue
+                k += 1
+                continue
+            expect_attr_val = False
             k += 1
 
         if gt == -1:
@@ -861,14 +938,22 @@ def normalize_epub_path(base_file_href, rel_url, is_css=False, allow_xml_entitie
 
 
 def get_relative_epub_path(from_file_href, target_book_path):
-    """计算从 from_file_href 到 target_book_path 的 POSIX 相对路径"""
+    """计算从 from_file_href 到 target_book_path 的 POSIX 相对路径（纯路径段计算，不依赖宿主 os.getcwd()）"""
     from_dir = posixpath.dirname(normalize_bookpath(from_file_href))
     target_norm = normalize_bookpath(target_book_path)
-    try:
-        rel = posixpath.relpath(target_norm, from_dir)
-    except Exception:
-        rel = target_norm
-    return rel.replace('\\', '/')
+    if not target_norm:
+        return ""
+    if not from_dir:
+        return target_norm
+    from_parts = [p for p in from_dir.split('/') if p and p != '.']
+    target_parts = [p for p in target_norm.split('/') if p and p != '.']
+    common = 0
+    max_common = min(len(from_parts), len(target_parts))
+    while common < max_common and from_parts[common] == target_parts[common]:
+        common += 1
+    up_count = len(from_parts) - common
+    rel_parts = ['..'] * up_count + target_parts[common:]
+    return '/'.join(rel_parts) if rel_parts else '.'
 
 
 def safe_decode_text(data, strict=False):
@@ -946,6 +1031,31 @@ def get_resample_filter(cur_w, cur_h, new_w, new_h):
     if scale_ratio < 0.6:
         return filter_bicubic
     return filter_lanczos
+
+
+def _rotate_image_preserve_info(img, angle):
+    """旋转图像：对 90/180/270 度使用无损 transpose，并完整保留 tRNS 透明信息，避免旋转后丢失透明通道"""
+    if img is None:
+        return img
+    rot = int(angle) % 360
+    if rot == 0:
+        return img
+    orig_trns = img.info.get('transparency')
+    transpose_ns = getattr(Image, 'Transpose', Image)
+    if rot == 90:
+        out = img.transpose(getattr(transpose_ns, 'ROTATE_270', 4))
+    elif rot == 180:
+        out = img.transpose(getattr(transpose_ns, 'ROTATE_180', 3))
+    elif rot == 270:
+        out = img.transpose(getattr(transpose_ns, 'ROTATE_90', 2))
+    else:
+        if orig_trns is not None and img.mode in ('P', 'RGB', 'L'):
+            work = img.convert('LA' if img.mode == 'L' else 'RGBA')
+            return work.rotate(-rot, expand=True)
+        return img.rotate(-rot, expand=True)
+    if orig_trns is not None and 'transparency' not in out.info and out.mode == img.mode:
+        out.info['transparency'] = orig_trns
+    return out
 
 
 def convert_cmyk_to_rgb(img, return_fallback=False):
@@ -1333,6 +1443,11 @@ def strip_jpeg_metadata_lossless(raw_data):
     if not saw_eoi or not saw_sos:
         raise ValueError("JPEG 缺少完整的图像扫描段 (SOS) 或结束标记 (EOI)")
 
+    # 若图像包含 MPF 多图索引段，删除其前的 APP1/COM 会改变主图总长度导致 MPF Image 0 Size / 相对偏移错位，
+    # 保守返回原始字节以保证多图与 UltraHDR GainMap 结构完好。
+    if saw_mpf and removed_any:
+        return data, False
+
     return bytes(out), removed_any
 
 
@@ -1371,6 +1486,11 @@ def validate_strict_lossless_compatibility(img, target_fmt):
 
     if target_fmt == 'WEBP':
         if mode in ('1', 'L', 'LA', 'P', 'PA', 'RGB', 'RGBA'):
+            icc_bytes = img.info.get('icc_profile')
+            if icc_bytes and _get_icc_color_space(icc_bytes) == 'GRAY':
+                raise LosslessCompatibilityError(
+                    f"严格无损模式拒绝转换：目标格式 WEBP 仅支持 RGB/RGBA 色彩空间，无法无损保留源模式 {mode} 的灰度 ICC 配置文件"
+                )
             return
         raise LosslessCompatibilityError(
             f"严格无损模式拒绝转换：目标格式 WEBP 仅支持 8 位 RGB/RGBA，无法无损保留源模式 {mode} 的位深或色彩空间"
@@ -1611,18 +1731,24 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
     if not has_pixel_or_meta_op:
         return False, target_fmt
 
-    # 仅开启“高级无损压缩”（非格式转换）时，若 JPEG 或原本为有损编码的 WebP 未要求缩放/旋转/去元数据，直接跳过防体积暴涨
-    if (
+    # 非显式格式转换时，“高级无损压缩”仅作用于可无损重压的格式（PNG / 无损 WebP / TIFF），
+    # 对 JPEG、有损 WebP 及其他格式（ICO/BMP/GIF 等）自动直通跳过，避免体积暴涨或因单张图标中止整批
+    is_adv_passthru_fmt = bool(
         opts.get('do_lossless')
         and not opts.get('do_conv')
+        and (
+            (orig_fmt == 'JPEG' and target_fmt == 'JPEG')
+            or (orig_fmt == 'WEBP' and target_fmt == 'WEBP' and _detect_webp_encoding(raw_data) == 'lossy')
+            or (orig_fmt not in ('PNG', 'WEBP', 'TIFF') and target_fmt == orig_fmt)
+        )
+    )
+    if (
+        is_adv_passthru_fmt
         and rot == 0
         and not scale_changes
         and not opts.get('strip_meta')
     ):
-        if orig_fmt == 'JPEG' and target_fmt == 'JPEG':
-            return False, target_fmt
-        if orig_fmt == 'WEBP' and target_fmt == 'WEBP' and _detect_webp_encoding(raw_data) == 'lossy':
-            return False, target_fmt
+        return False, target_fmt
 
     if img_obj.mode == 'CMYK':
         return True, target_fmt
@@ -1653,7 +1779,10 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
             return True
         return False
 
-    is_lossless_mode = bool(opts.get('do_lossless') or (opts.get('do_conv') and opts.get('conv_type') == 'lossless'))
+    is_lossless_mode = bool(
+        (opts.get('do_conv') and opts.get('conv_type') == 'lossless')
+        or (opts.get('do_lossless') and not is_adv_passthru_fmt)
+    )
     if target_fmt == 'JPEG' and is_lossless_mode and orig_fmt == 'JPEG':
         if not opts.get('strip_meta'):
             return False, target_fmt
@@ -1665,7 +1794,12 @@ def should_reencode_image(img_info, opts, img_obj, raw_data=None):
     if is_lossless_mode:
         return True, target_fmt
 
-    if opts.get('do_qlty') and opts.get('auto_grayscale') and img_obj.mode not in ('L', 'LA', '1'):
+    if (
+        (opts.get('do_qlty') or (opts.get('do_conv') and opts.get('conv_type') == 'quality'))
+        and opts.get('auto_grayscale')
+        and img_obj.mode not in ('L', 'LA', '1', 'F')
+        and img_obj.mode not in _HIGH_BIT_GRAY_MODES
+    ):
         return True, target_fmt
 
     if opts.get('strip_meta'):
@@ -1730,6 +1864,24 @@ def _downscale_high_bit_gray_to_l(img):
     return img.convert('L')
 
 
+def _downscale_high_bit_gray_with_alpha(img):
+    """将携带 tRNS 关键色透明的高位深灰度图（如 16 位 PNG I;16）安全缩放为 8 位 LA，完整保留灰度精度与透明通道"""
+    l_img = _downscale_high_bit_gray_to_l(img)
+    trns = img.info.get('transparency')
+    if img.mode in _GRAY_16BIT_MODES and isinstance(trns, int) and 0 <= trns <= 65535:
+        src16 = img if img.mode == 'I;16' else img.convert('I;16')
+        # Pillow 对 I;16 的 point(callable) 仅拟合仿射线性变换，必须使用 65536 项精确查表生成 tRNS Alpha 掩码
+        lut = [255] * 65536
+        lut[trns] = 0
+        try:
+            alpha = src16.point(lut, 'L')
+        except Exception:
+            pixels = src16.get_flattened_data() if hasattr(src16, 'get_flattened_data') else src16.getdata()
+            alpha = Image.frombytes('L', src16.size, bytes(0 if p == trns else 255 for p in pixels))
+        return Image.merge('LA', (l_img, alpha))
+    return l_img
+
+
 def is_near_grayscale(img, tolerance=8):
     """
     快速检测图像是否为黑白或近灰度图像（任意像素色差超过容差即视为彩色）：
@@ -1757,11 +1909,22 @@ def is_near_grayscale(img, tolerance=8):
                 raw_pal = img.getpalette()
             if raw_pal:
                 n_pal = min(256, len(raw_pal) // stride)
-                colorful_indices = [
-                    idx for idx in range(n_pal)
-                    if abs(raw_pal[idx * stride] - raw_pal[idx * stride + 1]) > tolerance
-                    or abs(raw_pal[idx * stride] - raw_pal[idx * stride + 2]) > tolerance
-                ]
+                trns_info = img.info.get('transparency')
+                colorful_indices = []
+                for idx in range(n_pal):
+                    if pal_mode == 'RGBA' and raw_pal[idx * stride + 3] == 0:
+                        continue
+                    if isinstance(trns_info, (bytes, bytearray)) and idx < len(trns_info) and trns_info[idx] == 0:
+                        continue
+                    if isinstance(trns_info, int) and idx == trns_info:
+                        continue
+                    rv, gv, bv = raw_pal[idx * stride], raw_pal[idx * stride + 1], raw_pal[idx * stride + 2]
+                    if (
+                        abs(rv - gv) > tolerance
+                        or abs(rv - bv) > tolerance
+                        or abs(gv - bv) > tolerance
+                    ):
+                        colorful_indices.append(idx)
                 if not colorful_indices:
                     # 调色板全部条目均为灰度色（越界索引在转 RGB 时亦映射为纯黑），零像素扫描直通
                     return True
@@ -1779,23 +1942,35 @@ def is_near_grayscale(img, tolerance=8):
                         return False
                 return True
 
+    def _channels_near_gray(im_obj):
+        if _image_has_transparency(im_obj):
+            rgba = im_obj.convert('RGBA') if im_obj.mode != 'RGBA' else im_obj
+            r, g, b, a = rgba.split()
+            vis_mask = a.point(lambda x: 255 if x > 0 else 0)
+            if ImageChops.darker(ImageChops.difference(r, g), vis_mask).getextrema()[1] > tolerance:
+                return False
+            if ImageChops.darker(ImageChops.difference(r, b), vis_mask).getextrema()[1] > tolerance:
+                return False
+            return ImageChops.darker(ImageChops.difference(g, b), vis_mask).getextrema()[1] <= tolerance
+        rgb = im_obj.convert('RGB') if im_obj.mode != 'RGB' else im_obj
+        r, g, b = rgb.split()
+        if ImageChops.difference(r, g).getextrema()[1] > tolerance:
+            return False
+        if ImageChops.difference(r, b).getextrema()[1] > tolerance:
+            return False
+        return ImageChops.difference(g, b).getextrema()[1] <= tolerance
+
     w, h = img.size
     if w * h > 65536 and img.mode in ('RGB', 'RGBA', 'RGBX'):
         res_obj = getattr(Image, 'Resampling', Image)
         nearest_filter = getattr(res_obj, 'NEAREST', getattr(Image, 'NEAREST', 0))
         sample = img.resize((min(w, 128), min(h, 128)), nearest_filter)
-        sample_rgb = sample.convert('RGB') if sample.mode != 'RGB' else sample
-        sr, sg, sb = sample_rgb.split()
-        if ImageChops.difference(sr, sg).getextrema()[1] > tolerance:
-            return False
-        if ImageChops.difference(sr, sb).getextrema()[1] > tolerance:
+        if img.mode == 'RGB' and img.info.get('transparency') is not None:
+            sample.info['transparency'] = img.info['transparency']
+        if not _channels_near_gray(sample):
             return False
 
-    rgb = img.convert('RGB') if img.mode != 'RGB' else img
-    r, g, b = rgb.split()
-    if ImageChops.difference(r, g).getextrema()[1] > tolerance:
-        return False
-    return ImageChops.difference(r, b).getextrema()[1] <= tolerance
+    return _channels_near_gray(img)
 
 
 def encode_single_image(img_info, opts, raw_data, warnings_out=None):
@@ -1810,7 +1985,7 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
       - 'kept_original'
     """
     with Image.open(BytesIO(raw_data)) as img:
-        if getattr(img, 'is_animated', False) and getattr(img, 'n_frames', 1) > 1:
+        if bool(getattr(img, 'is_animated', False)):
             return None, img_info['format'], 'skipped_animated'
 
         needs_reencode, target_fmt = should_reencode_image(img_info, opts, img, raw_data=raw_data)
@@ -1818,7 +1993,7 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             return None, target_fmt, 'skipped_no_change'
 
         only_for_grayscale = False
-        if opts.get('do_qlty') and opts.get('auto_grayscale'):
+        if (opts.get('do_qlty') or (opts.get('do_conv') and opts.get('conv_type') == 'quality')) and opts.get('auto_grayscale'):
             opts_no_gray = dict(opts, auto_grayscale=False)
             only_for_grayscale = not should_reencode_image(img_info, opts_no_gray, img, raw_data=raw_data)[0]
 
@@ -1868,18 +2043,22 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             scale_changes_size = (scaled_w, scaled_h) != (eff_w, eff_h)
 
         is_conv_lossless = bool(opts.get('do_conv') and opts.get('conv_type') == 'lossless')
-        # 非显式格式转换时，高级无损压缩面板仅作用于无损格式（PNG/WEBP/TIFF），不因混合列表中的 JPEG 缩放/旋转/去元数据而中止整批任务
-        is_jpeg_passthru_under_adv = (
+        # 非显式格式转换时，高级无损压缩面板仅作用于无损格式（PNG / 无损 WebP / TIFF），
+        # 不因混合列表中的 JPEG、有损 WebP 或 ICO/BMP/GIF 在叠加缩放/旋转/去元数据时强制无损编码或中止整批任务
+        is_passthru_under_adv = (
             not is_conv_lossless
-            and orig_fmt == 'JPEG'
-            and target_fmt == 'JPEG'
+            and (
+                (orig_fmt == 'JPEG' and target_fmt == 'JPEG')
+                or (orig_fmt == 'WEBP' and target_fmt == 'WEBP' and _detect_webp_encoding(raw_data) == 'lossy')
+                or (orig_fmt not in ('PNG', 'WEBP', 'TIFF') and target_fmt == orig_fmt)
+            )
         )
         is_strict_lossless = bool(
             is_conv_lossless
             or (
                 opts.get('do_lossless')
                 and not (opts.get('do_depth') and target_fmt == 'PNG')
-                and not is_jpeg_passthru_under_adv
+                and not is_passthru_under_adv
             )
         )
 
@@ -1943,9 +2122,11 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 cmyk_converted_to_rgb = (img.mode != 'CMYK')
                 if cmyk_icc_fallback and warnings_out is not None and 'cmyk_icc_fallback' not in warnings_out:
                     warnings_out.append('cmyk_icc_fallback')
+        if img.mode == 'LAB' and not (is_strict_lossless and target_fmt == 'TIFF'):
+            img = convert_lab_to_rgb(img)
 
         if rot_angle != 0:
-            img = img.rotate(-rot_angle, expand=True)
+            img = _rotate_image_preserve_info(img, rot_angle)
 
         cur_w, cur_h = img.size
 
@@ -1959,6 +2140,8 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 if img.mode == 'P':
                     # 缩放本身会重采样像素，Pillow 对 P 模式执行 LANCZOS/BICUBIC/BOX 会退化为最近邻插值，先转真彩色以保证缩放画质
                     img = img.convert('RGBA' if _image_has_transparency(img) else 'RGB')
+                elif img.mode in _HIGH_BIT_GRAY_MODES and _image_has_transparency(img) and not is_strict_lossless:
+                    img = _downscale_high_bit_gray_with_alpha(img)
                 elif img.mode in ('RGB', 'L') and _image_has_transparency(img):
                     # RGB/L 携带 PNG tRNS 关键色透明时直接重采样会产生关键色光晕且破坏透明匹配，先展开显式 Alpha 通道
                     img = img.convert('RGBA' if img.mode == 'RGB' else 'LA')
@@ -2028,15 +2211,15 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             # BMP / GIF 保持已通过严格无损校验的原始模式
         else:
             if target_fmt == 'JPEG':
+                if img.mode in _HIGH_BIT_GRAY_MODES:
+                    img = _downscale_high_bit_gray_with_alpha(img) if has_transparency else _downscale_high_bit_gray_to_l(img)
                 if has_transparency:
-                    if orig_icc and not icc_baked_to_srgb and img.mode in ('P', 'PA', 'LA'):
+                    if orig_icc and not icc_baked_to_srgb and img.mode in ('P', 'PA', 'LA', 'L'):
                         _try_bake_icc()
                     bg = Image.new('RGB', img.size, (255, 255, 255))
                     rgba_img = img.convert('RGBA')
                     bg.paste(rgba_img, mask=rgba_img.split()[3])
                     img = bg
-                elif img.mode in _HIGH_BIT_GRAY_MODES:
-                    img = _downscale_high_bit_gray_to_l(img)
                 elif img.mode not in ('RGB', 'L'):
                     if orig_icc and not icc_baked_to_srgb and img.mode in ('P', 'PA'):
                         _try_bake_icc()
@@ -2061,28 +2244,42 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             elif target_fmt == 'BMP':
                 # Pillow 的 BMP 编码器不支持 LA 模式及 PNG tRNS 关键色透明
                 if img.mode in _HIGH_BIT_GRAY_MODES:
-                    img = _downscale_high_bit_gray_to_l(img)
+                    img = _downscale_high_bit_gray_with_alpha(img) if has_transparency else _downscale_high_bit_gray_to_l(img)
                 elif (has_transparency and img.mode != 'RGBA') or img.mode == 'LA' or img.mode not in ('RGB', 'RGBA', 'P', 'L', '1'):
+                    if orig_icc and not icc_baked_to_srgb and img.mode in ('L', 'LA', 'P', 'PA'):
+                        _try_bake_icc()
                     img = img.convert('RGBA')
                     img.info.pop('transparency', None)
+                if img.mode == 'LA':
+                    img = img.convert('RGBA')
             elif target_fmt == 'WEBP':
                 if img.mode in _HIGH_BIT_GRAY_MODES:
-                    img = _downscale_high_bit_gray_to_l(img)
+                    img = _downscale_high_bit_gray_with_alpha(img) if has_transparency else _downscale_high_bit_gray_to_l(img)
+                # WebP 编码器始终输出 3/4 通道 RGB/RGBA，携带灰度 ICC 时必须先烘焙至 sRGB，严禁将 GRAY ICC 写入 RGB WebP
+                if orig_icc and not icc_baked_to_srgb and (was_gray_mode or _get_icc_color_space(orig_icc) == 'GRAY'):
+                    _try_bake_icc()
                 elif has_transparency and img.mode != 'RGBA':
+                    if orig_icc and not icc_baked_to_srgb and img.mode in ('L', 'LA', 'P', 'PA'):
+                        _try_bake_icc()
                     # WEBP 不识别 RGB/L 的 tRNS 关键色透明，需先展开为 RGBA 防止透明背景变实色
                     img = img.convert('RGBA')
                     img.info.pop('transparency', None)
                 elif img.mode not in ('RGB', 'RGBA', 'P', 'L', 'LA'):
+                    if orig_icc and not icc_baked_to_srgb and img.mode in ('L', 'LA', 'P', 'PA'):
+                        _try_bake_icc()
                     img = img.convert('RGBA')
+                if has_transparency and img.mode != 'RGBA':
+                    img = img.convert('RGBA')
+                    img.info.pop('transparency', None)
             else:
                 if img.mode in _HIGH_BIT_GRAY_MODES:
-                    img = _downscale_high_bit_gray_to_l(img)
+                    img = _downscale_high_bit_gray_with_alpha(img) if has_transparency else _downscale_high_bit_gray_to_l(img)
                 elif img.mode not in ('RGB', 'RGBA', 'P', 'L', 'LA'):
                     img = img.convert('RGBA')
 
-        # 黑白/灰度图自动降色（质量压缩启用时生效，保留调色板/Alpha 透明通道）
+        # 黑白/灰度图自动降色（质量压缩或非无损格式转化启用时生效，保留调色板/Alpha 透明通道）
         converted_to_gray = False
-        if opts.get('do_qlty') and opts.get('auto_grayscale'):
+        if (opts.get('do_qlty') or (opts.get('do_conv') and not is_strict_lossless)) and opts.get('auto_grayscale'):
             if is_near_grayscale(img):
                 if orig_icc and not icc_baked_to_srgb:
                     _try_bake_icc()
@@ -2116,27 +2313,26 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 _try_bake_icc()
             if img.mode in _HIGH_BIT_GRAY_MODES:
                 img = _downscale_high_bit_gray_to_l(img)
+            if img.mode not in ('P', '1', 'L'):
+                source_was_opaque = not _image_has_transparency(img)
 
-            source_was_opaque = not _image_has_transparency(img)
+                def _fallback_quantize_png(pil_img):
+                    if _image_has_transparency(pil_img):
+                        fastoctree = getattr(getattr(Image, 'Quantize', Image), 'FASTOCTREE', 2)
+                        return pil_img.convert('RGBA').quantize(colors=256, method=fastoctree)
+                    adaptive_pal = getattr(getattr(Image, 'Palette', Image), 'ADAPTIVE', 1)
+                    return pil_img.convert('P', palette=adaptive_pal, colors=256)
 
-            def _fallback_quantize_png(pil_img):
-                if _image_has_transparency(pil_img):
-                    fastoctree = getattr(getattr(Image, 'Quantize', Image), 'FASTOCTREE', 2)
-                    return pil_img.convert('RGBA').quantize(colors=256, method=fastoctree)
-                adaptive_pal = getattr(getattr(Image, 'Palette', Image), 'ADAPTIVE', 1)
-                return pil_img.convert('P', palette=adaptive_pal, colors=256)
-
-            if HAS_IMAGEQUANT and imagequant is not None:
-                try:
-                    if img.mode != 'RGBA':
-                        img = img.convert('RGBA')
-                    img = imagequant.quantize_pil_image(img, max_quality=100)
-                except Exception:
+                if HAS_IMAGEQUANT and imagequant is not None:
+                    try:
+                        iq_src = img if img.mode == 'RGBA' else img.convert('RGBA')
+                        img = imagequant.quantize_pil_image(iq_src, max_quality=100)
+                    except Exception:
+                        img = _fallback_quantize_png(img)
+                else:
                     img = _fallback_quantize_png(img)
-            else:
-                img = _fallback_quantize_png(img)
 
-            img = _optimize_quantized_png_palette(img, source_was_opaque=source_was_opaque)
+                img = _optimize_quantized_png_palette(img, source_was_opaque=source_was_opaque)
 
         if opts.get('do_conv') and opts.get('conv_type') == 'quality':
             if target_fmt == 'JPEG':
@@ -2155,7 +2351,7 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             if opts.get('progressive_jpeg'):
                 save_kwargs['progressive'] = True
 
-        if is_conv_lossless or (opts.get('do_lossless') and not is_jpeg_passthru_under_adv):
+        if is_conv_lossless or (opts.get('do_lossless') and not is_passthru_under_adv):
             lvl = opts['conv_lossless_level'] if is_conv_lossless else opts['lossless_level']
             if target_fmt == 'JPEG':
                 # 双重保险：严格无损模式绝不允许将 Quality 90/95 当作 JPEG 无损编码
@@ -2177,6 +2373,13 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 webp_method, webp_effort_qlty = _WEBP_LOSSLESS_PRESETS[lvl_idx]
                 save_kwargs['method'] = webp_method
                 save_kwargs['quality'] = webp_effort_qlty
+            elif target_fmt == 'TIFF':
+                lvl_clamped = max(0, min(9, int(lvl)))
+                orig_comp_low = str(orig_tiff_compression or '').strip().lower()
+                if lvl_clamped >= 4 or orig_comp_low in _TIFF_LOSSY_COMPRESSIONS:
+                    save_kwargs['compression'] = 'tiff_deflate'
+                elif lvl_clamped >= 1 or not orig_comp_low or orig_comp_low in ('raw', 'none'):
+                    save_kwargs['compression'] = 'tiff_lzw'
 
         # 未显式指定质量/无损参数时（如仅旋转、仅缩放或无法无损剥离元数据而回退有损重编码）
         if target_fmt == 'JPEG' and 'quality' not in save_kwargs:
@@ -2186,6 +2389,8 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             save_kwargs['quality'] = 95
         elif target_fmt == 'PNG' and 'optimize' not in save_kwargs and 'compress_level' not in save_kwargs:
             save_kwargs['optimize'] = True
+        if target_fmt == 'WEBP' and not save_kwargs.get('lossless'):
+            save_kwargs.setdefault('method', 5)
         elif target_fmt == 'TIFF' and 'compression' not in save_kwargs:
             orig_comp_low = str(orig_tiff_compression or '').strip().lower()
             if is_strict_lossless and (not orig_comp_low or orig_comp_low in _TIFF_LOSSY_COMPRESSIONS):
@@ -2194,18 +2399,34 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
             elif orig_tiff_compression:
                 save_kwargs['compression'] = orig_tiff_compression
 
+        # 低色数 8 位调色板 PNG 显式位深打包（像素级严格等价，即使未开启 optimize=True 也可触发 1/2/4-bit 打包）
+        if target_fmt == 'PNG' and img.mode == 'P' and 'bits' not in save_kwargs:
+            try:
+                p_extrema = img.getextrema()
+                if isinstance(p_extrema, tuple) and isinstance(p_extrema[1], int) and p_extrema[1] >= 0:
+                    n_used_idx = p_extrema[1] + 1
+                    if n_used_idx <= 2:
+                        save_kwargs['bits'] = 1
+                    elif n_used_idx <= 4:
+                        save_kwargs['bits'] = 2
+                    elif n_used_idx <= 16:
+                        save_kwargs['bits'] = 4
+            except Exception:
+                pass
+
         # ICC 回写与剥离最终判定：
         # 1) 已成功烘焙至 sRGB 或发生不兼容模式切换：移除原 ICC；
         # 2) 未勾选去元数据且兼容（或严格无损保留原像素）：显式回写原 ICC；
         # 3) 勾选去元数据但 ICC 烘焙失败且兼容：保留原 ICC（仅清除 EXIF/文本等非色彩元数据）；
         # 4) ICC 烘焙失败且目标格式/模式无法保留原 ICC：中止转换，严禁静默丢弃导致偏色。
         is_gray_now = (img.mode in ('L', 'LA', '1', 'F') or img.mode in _HIGH_BIT_GRAY_MODES)
+        is_gray_output = is_gray_now and (target_fmt != 'WEBP')
         is_cmyk_now = (img.mode == 'CMYK')
         icc_mode_compatible = (
             (not icc_baked_to_srgb)
             and (not cmyk_converted_to_rgb)
             and (not converted_to_gray)
-            and (was_gray_mode == is_gray_now)
+            and (was_gray_mode == is_gray_output)
             and (was_cmyk == is_cmyk_now)
         )
         should_keep_icc = (
@@ -2256,46 +2477,75 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 if preserved_tiffinfo:
                     save_kwargs['tiffinfo'] = preserved_tiffinfo
             elif preserved_exif and target_fmt in ('JPEG', 'WEBP', 'PNG'):
-                save_kwargs['exif'] = preserved_exif
+                if target_fmt == 'JPEG' and len(preserved_exif) > 65533:
+                    # JPEG APP1 段硬性上限为 65533 字节；优先剔除超大私有/注释标签后重试，仍超限时安全省略并提示用户
+                    trimmed_exif = None
+                    try:
+                        ex_obj = Image.Exif()
+                        ex_obj.load(preserved_exif)
+                        for k in list(ex_obj.keys()):
+                            v = ex_obj.get(k)
+                            if isinstance(v, (bytes, bytearray, str)) and len(v) > 8192:
+                                del ex_obj[k]
+                        cand = ex_obj.tobytes()
+                        if len(cand) <= 65533:
+                            trimmed_exif = cand
+                    except Exception:
+                        trimmed_exif = None
+                    if trimmed_exif:
+                        save_kwargs['exif'] = trimmed_exif
+                    if warnings_out is not None and 'jpeg_exif_too_long' not in warnings_out:
+                        warnings_out.append('jpeg_exif_too_long')
+                else:
+                    save_kwargs['exif'] = preserved_exif
 
-            # 保留 DPI / JFIF 密度（含无单位密度比例 jfif_unit=0 与厘米密度 jfif_unit=2）及结构性显示元数据
-            swapped_axes = bool((rot_angle in (90, 270)) ^ exif_swaps_wh)
-            valid_dpi = None
-            if (
-                isinstance(orig_dpi, (tuple, list))
-                and len(orig_dpi) == 2
-                and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in orig_dpi)
-            ):
-                valid_dpi = (float(orig_dpi[1]), float(orig_dpi[0])) if swapped_axes else (float(orig_dpi[0]), float(orig_dpi[1]))
+        # 保留结构性显示控制元数据：DPI / JFIF 密度（含 unit=0 比例与 unit=2 每厘米像素）及渐进式编码标记（非隐私元数据）
+        swapped_axes = bool((rot_angle in (90, 270)) ^ exif_swaps_wh)
+        valid_dpi = None
+        if (
+            isinstance(orig_dpi, (tuple, list))
+            and len(orig_dpi) == 2
+            and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in orig_dpi)
+        ):
+            valid_dpi = (float(orig_dpi[1]), float(orig_dpi[0])) if swapped_axes else (float(orig_dpi[0]), float(orig_dpi[1]))
 
-            if target_fmt == 'JPEG':
-                valid_jfif_density = (
-                    isinstance(orig_jfif_density, (tuple, list))
-                    and len(orig_jfif_density) == 2
-                    and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in orig_jfif_density)
+        if target_fmt == 'JPEG':
+            valid_jfif_density = (
+                isinstance(orig_jfif_density, (tuple, list))
+                and len(orig_jfif_density) == 2
+                and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in orig_jfif_density)
+            )
+            if orig_jfif_unit in (0, 1, 2) and valid_jfif_density:
+                jd = (
+                    (max(1, min(65535, int(round(orig_jfif_density[1])))), max(1, min(65535, int(round(orig_jfif_density[0])))))
+                    if swapped_axes
+                    else (max(1, min(65535, int(round(orig_jfif_density[0])))), max(1, min(65535, int(round(orig_jfif_density[1])))))
                 )
-                if orig_jfif_unit in (0, 1, 2) and valid_jfif_density:
-                    jd = (
-                        (max(1, min(65535, int(round(orig_jfif_density[1])))), max(1, min(65535, int(round(orig_jfif_density[0])))))
-                        if swapped_axes
-                        else (max(1, min(65535, int(round(orig_jfif_density[0])))), max(1, min(65535, int(round(orig_jfif_density[1])))))
-                    )
-                    if orig_jfif_unit == 1:
-                        save_kwargs['dpi'] = jd
-                    else:
-                        # unit=0（无单位密度比例）或 unit=2（每厘米像素数）：Pillow save() 无法直接写入，编码后原地回写 APP0 JFIF
-                        pending_jfif_patch = (int(orig_jfif_unit), jd)
-                elif valid_dpi is not None:
-                    save_kwargs['dpi'] = (max(1, int(round(valid_dpi[0]))), max(1, int(round(valid_dpi[1]))))
-                if orig_progressive:
-                    save_kwargs['progressive'] = True
-            elif target_fmt in ('PNG', 'TIFF', 'BMP') and valid_dpi is not None:
-                save_kwargs['dpi'] = valid_dpi
+                if orig_jfif_unit == 1:
+                    save_kwargs['dpi'] = jd
+                else:
+                    # unit=0（无单位密度比例）或 unit=2（每厘米像素数）：Pillow save() 无法直接写入，编码后原地回写 APP0 JFIF
+                    pending_jfif_patch = (int(orig_jfif_unit), jd)
+            elif valid_dpi is not None:
+                save_kwargs['dpi'] = (max(1, int(round(valid_dpi[0]))), max(1, int(round(valid_dpi[1]))))
+            if orig_progressive:
+                save_kwargs['progressive'] = True
+        elif target_fmt in ('PNG', 'TIFF', 'BMP') and valid_dpi is not None:
+            save_kwargs['dpi'] = valid_dpi
+
+        if target_fmt == 'WEBP' and (img.width > 16383 or img.height > 16383):
+            raise ValueError(
+                f"图片尺寸 ({img.width}×{img.height}) 超出 WebP 格式单边上限 (16383 px)，请先启用缩放或选择其他格式"
+            )
+        if target_fmt == 'JPEG' and (img.width > 65535 or img.height > 65535):
+            raise ValueError(
+                f"图片尺寸 ({img.width}×{img.height}) 超出 JPEG 格式单边上限 (65535 px)"
+            )
 
         out_io = BytesIO()
         try:
             img.save(out_io, **save_kwargs)
-        except Exception:
+        except Exception as save_err:
             # 1) 某些 TIFF 压缩方式（如 jpeg/packbits）可能不兼容 16/32 位模式，回退无压缩 raw 保存以保精度
             # 2) 低版本 Pillow/libwebp 不支持 exact 参数时，回退常规无损 WebP 并记录提示
             if target_fmt == 'TIFF' and 'compression' in save_kwargs:
@@ -2306,6 +2556,16 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
                 save_kwargs.pop('exact', None)
                 if warnings_out is not None and 'webp_exact_fallback' not in warnings_out:
                     warnings_out.append('webp_exact_fallback')
+                out_io = BytesIO()
+                img.save(out_io, **save_kwargs)
+            elif target_fmt == 'PNG' and 'bits' in save_kwargs:
+                save_kwargs.pop('bits', None)
+                out_io = BytesIO()
+                img.save(out_io, **save_kwargs)
+            elif target_fmt == 'JPEG' and 'exif' in save_kwargs and 'exif' in str(save_err).lower():
+                save_kwargs.pop('exif', None)
+                if warnings_out is not None and 'jpeg_exif_too_long' not in warnings_out:
+                    warnings_out.append('jpeg_exif_too_long')
                 out_io = BytesIO()
                 img.save(out_io, **save_kwargs)
             else:
@@ -2320,7 +2580,12 @@ def encode_single_image(img_info, opts, raw_data, warnings_out=None):
         # 2) 高级无损压缩（含位深压缩）在不改变格式/尺寸/旋转/去元数据且无方向/CMYK纠偏时；
         # 3) 格式转化显式开启 conv_keep_smaller 且无方向/CMYK纠偏、无缩放/旋转/去元数据时；
         # 若重编码后体积不小于原图，直接保留原图字节与原格式。
-        should_protect_qlty = bool(opts.get('do_qlty') and opts.get('keep_smaller'))
+        should_protect_qlty = bool(
+            opts.get('do_qlty')
+            and opts.get('keep_smaller')
+            and not exif_rot_needed
+            and not cmyk_converted_to_rgb
+        )
         should_protect_lossless = bool(
             opts.get('do_lossless')
             and not exif_rot_needed
@@ -2453,6 +2718,161 @@ class _DaemonWorkerPool:
                     pass
 
 
+def _write_temp_bytes_in_dir(temp_dir_path, data, prefix="tmp_"):
+    """原子化将字节写入指定临时目录（纯函数，可在 Worker 线程安全调用）；
+    采用 uuid + 'xb' 独占创建，避免 Windows 下 NamedTemporaryFile 在 ACL 异常目录触发 TMP_MAX 死循环，
+    失败时立即清理残缺文件并安全回退至内存暂存。"""
+    if not temp_dir_path:
+        return None
+    candidate_path = None
+    try:
+        for _ in range(8):
+            candidate_path = os.path.join(temp_dir_path, f"{prefix}{uuid.uuid4().hex}.bin")
+            try:
+                with open(candidate_path, 'xb') as tf:
+                    tf.write(data)
+                return candidate_path
+            except FileExistsError:
+                candidate_path = None
+                continue
+        return None
+    except Exception as e:
+        print(f"写入临时文件失败，将回退至内存暂存: {e}")
+        if candidate_path and os.path.exists(candidate_path):
+            try:
+                os.unlink(candidate_path)
+            except Exception:
+                pass
+        return None
+
+
+def _resolve_item_mime_pure(item, basename=None):
+    """
+    按严格优先级确定 Manifest MIME（纯函数，供提交与重命名预览共用）：
+    1. 本次编码转换了格式，或重编码输出格式与原 Manifest MIME 不一致（误命名图片纠偏）：以实际输出格式 (_FORMAT_TO_MIME) 为准；
+    2. 未转换格式且未发生 MIME 变更：优先保留原 Manifest 的 old_mime；
+    3. 原 MIME 不存在：查 _MIME_MAP 再尝试 mimetypes.guess_type()；
+    4. 仍无法判断：返回 None，绝不伪装成 image/jpeg。
+    """
+    actual_fmt = (item.get('actual_fmt') or '').upper()
+    actual_mime = _FORMAT_TO_MIME.get(actual_fmt) if actual_fmt else None
+    old_mime = item.get('old_mime')
+    has_mime_mismatch = bool(
+        item.get('mime_changed')
+        or (actual_mime and old_mime and normalize_image_mime(actual_mime) != normalize_image_mime(old_mime))
+    )
+    if item.get('fmt_changed') or has_mime_mismatch:
+        if actual_mime:
+            return actual_mime
+        return get_image_mime(basename or item.get('new_basename') or item.get('candidate_basename'))
+    if old_mime:
+        return old_mime
+    return get_image_mime(basename or item.get('new_basename') or item.get('candidate_basename'))
+
+
+def _resolve_rename_plan_pure(
+    staged_renames,
+    existing_ids,
+    existing_bookpaths,
+    session_deleted_bookpaths,
+    has_addbookpath=True,
+):
+    """
+    纯函数安全消解改名冲突（供 _resolve_staged_renames 与重命名预览共用，确保所见即所得）：
+    禁止复用旧 ID 与历史已删路径，校验 MIME 兼容性及旧版 addfile 重名风险。
+    返回: (staged_add_delete, staged_id_map, staged_href_map, staged_bookpath_map, updated_ids, updated_bookpaths)
+    """
+    work_ids = set(existing_ids)
+    work_bps = set(existing_bookpaths)
+    deleted_bps = set(session_deleted_bookpaths)
+
+    staged_add_delete = []
+    staged_id_map = {}
+    staged_href_map = {}
+    staged_bookpath_map = {}
+
+    vacating_bp_to_mime = {}
+    for item in staged_renames:
+        old_bp_low = item['old_bookpath'].lower()
+        vacating_bp_to_mime[old_bp_low] = normalize_image_mime(
+            item.get('old_mime') or get_image_mime(item['old_bookpath'])
+        )
+        # 永不释放旧 ID（避免同 ID 先删后增）；仅对非本会话历史删除的旧路径预释放占位
+        if old_bp_low not in deleted_bps:
+            work_bps.discard(old_bp_low)
+
+    # 旧版 Sigil 回退 addfile 时会统一写入默认目录，需按 basename 全局去重防跨子目录互相覆盖
+    existing_basenames = set()
+    if not has_addbookpath:
+        for bp_low in work_bps:
+            existing_basenames.add(posixpath.basename(bp_low))
+
+    for item in staged_renames:
+        name_part = item['name_part']
+        new_ext = item['new_ext']
+        old_bookpath_dir = item['old_bookpath_dir']
+        old_href_dir = item['old_href_dir']
+
+        clean_stem = re.sub(r'[^\w\-]', '_', name_part)
+        base_new_id = f"img_{clean_stem}_{new_ext}" if new_ext else f"img_{clean_stem}"
+        new_id = base_new_id
+        id_counter = 1
+        while new_id in work_ids:
+            new_id = f"{base_new_id}_{id_counter}"
+            id_counter += 1
+        work_ids.add(new_id)
+
+        new_basename = item['candidate_basename']
+        new_bookpath = item['candidate_bookpath']
+        new_href = item['candidate_href']
+        target_mime = normalize_image_mime(_resolve_item_mime_pure(item, new_basename))
+        href_counter = 1
+
+        def _is_path_blocked(bp_low, base_low, expected_mime=target_mime):
+            if bp_low in work_bps or bp_low in deleted_bps:
+                return True
+            # 若命中待释放旧路径但 MIME 不兼容，禁止复用（否则会退化为同路径先删后增导致丢图）
+            if bp_low in vacating_bp_to_mime and vacating_bp_to_mime[bp_low] != expected_mime:
+                return True
+            if not has_addbookpath and base_low in existing_basenames:
+                return True
+            return False
+
+        while _is_path_blocked(new_bookpath.lower(), new_basename.lower()):
+            new_basename = f"{name_part}_{href_counter}.{new_ext}" if new_ext else f"{name_part}_{href_counter}"
+            new_bookpath = normalize_bookpath(posixpath.join(old_bookpath_dir, new_basename)) if old_bookpath_dir else new_basename
+            new_href = normalize_bookpath(posixpath.join(old_href_dir, new_basename)) if old_href_dir else new_basename
+            href_counter += 1
+
+        work_bps.add(new_bookpath.lower())
+        if not has_addbookpath:
+            existing_basenames.add(new_basename.lower())
+
+        staged_id_map[item['id']] = new_id
+        staged_href_map[item['old_href']] = new_href
+        staged_bookpath_map[item['old_bookpath']] = new_bookpath
+        staged_add_delete.append({
+            'id': item['id'],
+            'old_href': item['old_href'],
+            'old_bookpath': item['old_bookpath'],
+            'old_mime': item.get('old_mime'),
+            'fmt_changed': item.get('fmt_changed', False),
+            'mime_changed': item.get('mime_changed', False),
+            'actual_fmt': item.get('actual_fmt'),
+            'new_id': new_id,
+            'new_basename': new_basename,
+            'new_bookpath': new_bookpath,
+            'properties': item.get('properties'),
+            'fallback': item.get('fallback'),
+            'overlay': item.get('overlay'),
+            'temp_path': item.get('temp_path'),
+            'data': item.get('data'),
+            'had_conflict': (href_counter > 1),
+        })
+
+    return staged_add_delete, staged_id_map, staged_href_map, staged_bookpath_map, work_ids, work_bps
+
+
 def _compute_rename_stems_pure(all_images, selected_imgs, cover_info, html_contents, cancel_event=None, rename_prefix='p'):
     """纯函数实现：按 Spine 阅读顺序统计图片调用链并计算新文件名（不引用任何 GUI / Tk 对象）"""
     prefix = _sanitize_rename_prefix(rename_prefix)
@@ -2472,7 +2892,7 @@ def _compute_rename_stems_pure(all_images, selected_imgs, cover_info, html_conte
     for k, v in bookpath_to_imgid.items():
         kl = k.lower()
         bookpath_to_imgid_lower[kl] = None if kl in bookpath_to_imgid_lower else v
-    img_call_positions = {img['id']: [] for img in all_images}
+    img_call_positions = {img['id']: [] for img in rename_candidates}
     call_counter = 0
 
     for html_id, html_href, html_text, _ in html_contents:
@@ -2494,7 +2914,7 @@ def _compute_rename_stems_pure(all_images, selected_imgs, cover_info, html_conte
                         tag_urls.append((u, True, allow_entities))
                 elif tok_kind == 'tag':
                     tag_text = html_text[tok_start:tok_end]
-                    is_media_tag = bool(_RE_MEDIA_TAG.match(tag_text))
+                    is_media_tag = bool(_RE_MEDIA_TAG_NAME.match(tag_text))
 
                     for attr_name, attr_val, _, _, _ in iter_tag_attributes(tag_text):
                         if not attr_val:
@@ -2586,8 +3006,8 @@ def _worker_async_prepare(all_images, selected_imgs, cover_info, html_contents, 
             prep_q.put((False, err_msg))
 
 
-def _worker_process_single_image(img_info, opts, raw_data, result_q, cancel_event):
-    """纯函数单图编码 Worker（绝不持有 CompressApp / Tk 引用，杜绝跨线程释放 Tk 引发 SIGABRT）"""
+def _worker_process_single_image(img_info, opts, raw_data, result_q, cancel_event, temp_dir_path=None):
+    """纯函数单图编码 Worker（直接落盘至临时目录避免阻塞 GUI 主线程，且绝不持有 Tk 引用）"""
     if cancel_event is not None and cancel_event.is_set():
         return
 
@@ -2597,7 +3017,13 @@ def _worker_process_single_image(img_info, opts, raw_data, result_q, cancel_even
         img_warnings = []
         new_data, target_fmt, status = encode_single_image(img_info, opts, raw_data, warnings_out=img_warnings)
         if cancel_event is None or not cancel_event.is_set():
-            result_q.put((True, img_id, new_data, target_fmt, orig_len, status, img_warnings))
+            new_len = len(new_data) if new_data is not None else orig_len
+            temp_path = None
+            if new_data is not None and temp_dir_path:
+                temp_path = _write_temp_bytes_in_dir(temp_dir_path, new_data, prefix="wrk_")
+                if temp_path is not None:
+                    new_data = None
+            result_q.put((True, img_id, new_data, target_fmt, orig_len, status, img_warnings, temp_path, new_len))
     except UnidentifiedImageError:
         if cancel_event is None or not cancel_event.is_set():
             result_q.put((False, img_id, "无法识别的图像格式或图片文件已损坏 (UnidentifiedImageError)", None, orig_len, 'error'))
@@ -2624,7 +3050,18 @@ def _worker_preview_compare(img_info_snap, opts, raw_data, cmp_q):
             cmp_q.put((True, (None, 0, target_fmt, status, img_warnings)))
             return
         with Image.open(BytesIO(new_data)) as cmp_raw:
-            cmp_img = convert_cmyk_to_rgb(cmp_raw.copy())
+            cmp_icc = cmp_raw.info.get('icc_profile')
+            cmp_copy = cmp_raw.copy()
+            was_cmp_cmyk = (cmp_copy.mode == 'CMYK')
+            if was_cmp_cmyk and cmp_icc and 'icc_profile' not in cmp_copy.info:
+                cmp_copy.info['icc_profile'] = cmp_icc
+            cmp_img = convert_cmyk_to_rgb(cmp_copy)
+            if cmp_img.mode == 'LAB':
+                cmp_img = convert_lab_to_rgb(cmp_img)
+            if cmp_icc and not was_cmp_cmyk:
+                baked_cmp, ok_cmp = convert_icc_to_srgb(cmp_img, cmp_icc)
+                if ok_cmp:
+                    cmp_img = baked_cmp
             if cmp_img.mode in _HIGH_BIT_GRAY_MODES:
                 cmp_img = _downscale_high_bit_gray_to_l(cmp_img)
             cmp_img.load()
@@ -2633,10 +3070,51 @@ def _worker_preview_compare(img_info_snap, opts, raw_data, cmp_q):
         cmp_q.put((False, cmp_err))
 
 
-def _worker_rename_preview(all_snap, sel_snap, cover_info, html_contents, css_contents, prefix, plan_q):
-    """纯函数重命名预览 Worker（不捕获任何 Tk / 窗口闭包引用）"""
+def _worker_load_preview_base(raw_data, load_q):
+    """纯函数预览原图异步解码 Worker（在后台完成解码/EXIF/CMYK/ICC 烘焙，绝不阻塞 GUI 主线程）"""
     try:
-        stems = _compute_rename_stems_pure(all_snap, sel_snap, cover_info, html_contents, rename_prefix=prefix)
+        with Image.open(BytesIO(raw_data)) as orig_img:
+            pw_raw, ph_raw = orig_img.size
+            if pw_raw * ph_raw > MAX_PIXELS:
+                raise ValueError(f"图片尺寸超出预览安全上限 ({pw_raw}×{ph_raw} > {MAX_PIXELS} 像素)")
+            orig_icc = orig_img.info.get('icc_profile')
+            unrotated = ImageOps.exif_transpose(orig_img)
+            if unrotated is orig_img:
+                unrotated = orig_img.copy()
+            was_orig_cmyk = (unrotated.mode == 'CMYK')
+            if was_orig_cmyk and orig_icc and 'icc_profile' not in unrotated.info:
+                unrotated.info['icc_profile'] = orig_icc
+            unrotated = convert_cmyk_to_rgb(unrotated)
+            if unrotated.mode == 'LAB':
+                unrotated = convert_lab_to_rgb(unrotated)
+            if orig_icc and not was_orig_cmyk:
+                baked_preview, ok_preview = convert_icc_to_srgb(unrotated, orig_icc)
+                if ok_preview:
+                    unrotated = baked_preview
+            if unrotated.mode in _HIGH_BIT_GRAY_MODES:
+                unrotated = _downscale_high_bit_gray_to_l(unrotated)
+            unrotated.load()
+        load_q.put((True, unrotated))
+    except Exception as load_err:
+        load_q.put((False, load_err))
+
+
+def _worker_rename_preview(
+    sel_snap,
+    cover_info,
+    html_contents,
+    css_contents,
+    prefix,
+    opts,
+    existing_ids,
+    existing_bookpaths,
+    session_deleted_bookpaths,
+    has_addbookpath,
+    plan_q,
+):
+    """纯函数重命名预览 Worker（与实际提交共用 _resolve_rename_plan_pure 冲突消解逻辑，所见即所得）"""
+    try:
+        stems = _compute_rename_stems_pure(None, sel_snap, cover_info, html_contents, rename_prefix=prefix) or {}
         css_ref_hrefs = set()
         for _cid, chref, ctext, _ in css_contents:
             if not ctext:
@@ -2645,7 +3123,63 @@ def _worker_rename_preview(all_snap, sel_snap, cover_info, html_contents, css_co
                 np, _ = normalize_epub_path(chref, u, is_css=True, allow_xml_entities=False)
                 if np:
                     css_ref_hrefs.add(np.lower())
-        plan_q.put((True, (stems or {}, css_ref_hrefs)))
+
+        cover_hrefs, cover_ids, _, _ = cover_info
+        do_conv = bool(opts.get('do_conv'))
+        conv_target = (opts.get('conv_target') or '').upper()
+        if conv_target == 'JPG':
+            conv_target = 'JPEG'
+
+        staged_preview = []
+        for im in sel_snap:
+            img_id = im['id']
+            old_href = normalize_bookpath(im['href'])
+            old_bp = normalize_bookpath(im.get('bookpath') or old_href)
+            if img_id in cover_ids or old_href in cover_hrefs:
+                continue
+            if img_id not in stems:
+                continue
+            old_basename = posixpath.basename(old_bp)
+            old_bp_dir = posixpath.dirname(old_bp)
+            old_href_dir = posixpath.dirname(old_href)
+            old_raw_ext = old_basename.rsplit('.', 1)[-1] if '.' in old_basename else ''
+            old_ext = old_raw_ext.upper() if old_raw_ext else ''
+            if old_ext == 'JPG':
+                old_ext = 'JPEG'
+            is_anim = bool(im.get('is_animated'))
+            fmt_changed = bool(do_conv and conv_target and not is_anim and (conv_target != old_ext or not old_ext))
+            new_ext = ('jpg' if conv_target == 'JPEG' else conv_target.lower()) if fmt_changed else old_raw_ext
+            name_part = stems[img_id]
+            cand_base = f"{name_part}.{new_ext}" if new_ext else name_part
+            cand_bp = normalize_bookpath(posixpath.join(old_bp_dir, cand_base)) if old_bp_dir else cand_base
+            cand_href = normalize_bookpath(posixpath.join(old_href_dir, cand_base)) if old_href_dir else cand_base
+            if cand_bp != old_bp or fmt_changed:
+                staged_preview.append({
+                    'id': img_id,
+                    'old_href': old_href,
+                    'old_bookpath': old_bp,
+                    'old_href_dir': old_href_dir,
+                    'old_bookpath_dir': old_bp_dir,
+                    'old_mime': im.get('mime') or get_image_mime(old_basename),
+                    'fmt_changed': fmt_changed,
+                    'mime_changed': fmt_changed,
+                    'actual_fmt': conv_target if fmt_changed else None,
+                    'name_part': name_part,
+                    'new_ext': new_ext,
+                    'candidate_basename': cand_base,
+                    'candidate_bookpath': cand_bp,
+                    'candidate_href': cand_href,
+                })
+
+        resolved_list, _, _, _, _, _ = _resolve_rename_plan_pure(
+            staged_preview,
+            existing_ids,
+            existing_bookpaths,
+            session_deleted_bookpaths,
+            has_addbookpath=has_addbookpath,
+        )
+        resolved_by_id = {it['id']: it for it in resolved_list}
+        plan_q.put((True, (stems, css_ref_hrefs, resolved_by_id)))
     except Exception as exc:
         plan_q.put((False, str(exc)))
 
@@ -2686,7 +3220,21 @@ class CompressApp:
         self._check_queue_job = None
         self._scroll_job = None
         self._resize_job = None
+        self._tree_resize_job = None
         self._search_job = None
+        self._init_load_job = None
+        self._is_loading_images = False
+        self._init_pending_items = None
+        self._init_cover_info = None
+        self._is_stopping = False
+        self._run_temp_dir_path = None
+        self._commit_wrote_bk = False
+        self._right_content_height = 0
+        self._name_counts = {}
+        self._cached_cover_cnt = 0
+        self._cached_anim_cnt = 0
+        self._cached_trans_cnt = 0
+        self._cache_images_sig = None
         self._search_trace_id = None
         self._preview_win = None
         self._preview_controller = None
@@ -2770,18 +3318,34 @@ class CompressApp:
             }
 
         self.root.title(f"CompressImg-Pro V{_get_plugin_version()}")
+        try:
+            self.dpi_scale = max(1.0, min(2.5, float(self.root.winfo_fpixels('1i')) / 96.0))
+        except Exception:
+            self.dpi_scale = 1.0
         sw = max(800, self.root.winfo_screenwidth() or 1280)
         sh = max(600, self.root.winfo_screenheight() or 800)
-        init_w = min(1240, max(960, sw - 80))
-        init_h = min(820, max(620, sh - 100))
-        min_w = min(980, max(760, sw - 60))
-        min_h = min(620, max(520, sh - 80))
-        self.root.geometry(f"{init_w}x{init_h}")
+        work_x, work_y, work_w, work_h = 0, 0, sw, sh
+        if sys.platform == 'win32':
+            try:
+                import ctypes
+                class _RECT(ctypes.Structure):
+                    _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long), ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+                rc = _RECT()
+                if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):
+                    rw = rc.right - rc.left
+                    rh = rc.bottom - rc.top
+                    if rw >= 640 and rh >= 480:
+                        work_x, work_y, work_w, work_h = int(rc.left), int(rc.top), int(rw), int(rh)
+            except Exception:
+                pass
+        init_w = min(self._sc(1240), max(760, work_w - 80))
+        init_h = min(self._sc(820), max(560, work_h - 80))
+        min_w = min(self._sc(980), max(720, work_w - 60))
+        min_h = min(self._sc(620), max(500, work_h - 60))
+        init_x = work_x + max(0, (work_w - init_w) // 2)
+        init_y = work_y + max(0, (work_h - init_h) // 2)
+        self.root.geometry(f"{init_w}x{init_h}+{init_x}+{init_y}")
         self.root.minsize(min_w, min_h)
-        try:
-            self.root.eval('tk::PlaceWindow . center')
-        except Exception:
-            pass
 
         self.style = ttk.Style()
         if 'clam' in self.style.theme_names():
@@ -2806,18 +3370,18 @@ class CompressApp:
         self.style.configure("TCombobox", foreground=t['fg'], fieldbackground=t['input_bg'], background=t['btn_bg'])
         self.style.map(
             'TCombobox',
-            fieldbackground=[('focus', t['accent']), ('readonly', t['input_bg']), ('disabled', t['input_bg']), ('!disabled', t['input_bg'])],
+            fieldbackground=[('readonly', t['input_bg']), ('disabled', t['input_bg']), ('!disabled', t['input_bg'])],
             selectbackground=[('focus', t['accent']), ('!focus', t['input_bg'])],
             selectforeground=[('focus', 'white'), ('!focus', t['fg'])],
-            foreground=[('focus', 'white'), ('!focus', t['fg'])]
+            foreground=[('disabled', t['fg_muted']), ('!disabled', t['fg'])]
         )
         self.style.configure("TSpinbox", foreground=t['fg'], fieldbackground=t['input_bg'], background=t['btn_bg'])
         self.style.map(
             'TSpinbox',
-            fieldbackground=[('focus', t['accent']), ('readonly', t['input_bg']), ('disabled', t['input_bg']), ('!disabled', t['input_bg'])],
+            fieldbackground=[('readonly', t['input_bg']), ('disabled', t['input_bg']), ('!disabled', t['input_bg'])],
             selectbackground=[('focus', t['accent']), ('!focus', t['input_bg'])],
             selectforeground=[('focus', 'white'), ('!focus', t['fg'])],
-            foreground=[('focus', 'white'), ('!focus', t['fg'])]
+            foreground=[('disabled', t['fg_muted']), ('!disabled', t['fg'])]
         )
 
         self.style.configure("TFrame", background=t['bg'])
@@ -2826,6 +3390,8 @@ class CompressApp:
 
         self.style.configure("TButton", font=(self.os_font, 10), padding=6, relief="flat", background=t['btn_bg'], foreground=t['fg'])
         self.style.map("TButton", background=[('active', t['btn_active']), ('disabled', t['btn_disabled_bg'])], foreground=[('disabled', t['btn_disabled_fg'])])
+        self.style.configure("Compact.TButton", font=(self.os_font, 9), padding=(8, 0), relief="flat", background=t['btn_bg'], foreground=t['fg'])
+        self.style.map("Compact.TButton", background=[('active', t['btn_active']), ('disabled', t['btn_disabled_bg'])], foreground=[('disabled', t['btn_disabled_fg'])])
 
         self.style.configure("Accent.TButton", font=(self.os_font, 10, "bold"), padding=6, relief="flat", background=t['accent'], foreground="white")
         self.style.map(
@@ -2835,8 +3401,13 @@ class CompressApp:
         )
 
         processing_color = "#154360"
+        processing_hover = "#b45309" if not self.is_dark else "#9a3412"
         self.style.configure("Processing.TButton", font=(self.os_font, 10, "bold"), padding=6, relief="flat", background=processing_color, foreground="white")
-        self.style.map("Processing.TButton", background=[('disabled', processing_color)], foreground=[('disabled', 'white')])
+        self.style.map(
+            "Processing.TButton",
+            background=[('active', processing_hover), ('disabled', processing_color)],
+            foreground=[('active', 'white'), ('disabled', 'white')]
+        )
 
         error_color = "#e74c3c"
         self.style.configure("Error.TButton", font=(self.os_font, 10, "bold"), padding=6, relief="flat", background=error_color, foreground="white")
@@ -2849,24 +3420,18 @@ class CompressApp:
             foreground=[('disabled', t['btn_disabled_fg'])]
         )
 
-        stop_bg = "#5a4218" if self.is_dark else "#fef3c7"
-        stop_fg = "#f6c96c" if self.is_dark else "#b45309"
-        stop_act = "#6d501d" if self.is_dark else "#fde68a"
-        self.style.configure("Stop.TButton", font=(self.os_font, 10, "bold"), padding=6, relief="flat", background=stop_bg, foreground=stop_fg)
-        self.style.map(
-            "Stop.TButton",
-            background=[('active', stop_act), ('disabled', t['btn_disabled_bg'])],
-            foreground=[('disabled', t['btn_disabled_fg'])]
-        )
-
-        self.style.configure("Treeview", rowheight=30, borderwidth=0, background=t['surface'], fieldbackground=t['surface'], foreground=t['fg'], font=(self.os_font, 10))
+        self.style.configure("Treeview", rowheight=self._sc(28), borderwidth=0, background=t['surface'], fieldbackground=t['surface'], foreground=t['fg'], font=(self.os_font, 10))
         self.style.configure("Treeview.Heading", font=(self.os_font, 10, "bold"), background=t['heading_bg'], foreground=t['fg'], relief="flat", padding=5)
         self.style.map('Treeview', background=[('selected', t['accent'])], foreground=[('selected', 'white')])
         self.style.map('Treeview.Heading', background=[('active', t['btn_active'])])
 
-        self.init_data()
         self.build_ui()
+        self._start_init_load()
         atexit.register(self._cleanup_temp_dir)
+
+    def _sc(self, px):
+        """按当前显示器 DPI 缩放像素尺寸"""
+        return max(1, int(round(px * getattr(self, 'dpi_scale', 1.0))))
 
     def _close_auxiliary_windows(self):
         """关闭非模态预览窗与重命名预览窗，防止批处理或退出时残留悬空句柄"""
@@ -2923,7 +3488,7 @@ class CompressApp:
         except Exception:
             pass
 
-        for job_attr in ('_check_queue_job', '_scroll_job', '_resize_job', '_search_job'):
+        for job_attr in ('_check_queue_job', '_scroll_job', '_resize_job', '_tree_resize_job', '_search_job', '_init_load_job'):
             job_id = getattr(self, job_attr, None)
             if job_id and self.root:
                 try:
@@ -2931,6 +3496,8 @@ class CompressApp:
                 except Exception:
                     pass
                 setattr(self, job_attr, None)
+        self._init_pending_items = None
+        self._is_loading_images = False
 
         if self.executor:
             try:
@@ -2946,14 +3513,6 @@ class CompressApp:
         if hasattr(self, 'process_queue') and self.process_queue is not None:
             self.process_queue.clear()
         self.inflight_mem_bytes = 0
-
-        if getattr(self, '_right_canvas', None) is not None:
-            try:
-                self._right_canvas.unbind_all("<MouseWheel>")
-                self._right_canvas.unbind_all("<Button-4>")
-                self._right_canvas.unbind_all("<Button-5>")
-            except Exception:
-                pass
 
         if getattr(self, '_search_trace_id', None) and getattr(self, 'var_search', None) is not None:
             try:
@@ -3080,6 +3639,8 @@ class CompressApp:
             'conv_lossless_lvl': f"{_to_int(self.combo_conv_lossless_level.get(), 2)}级",
             'conv_qlty': _to_int(self.sp_conv_qlty.get(), 80),
             'conv_keep_smaller': self.var_conv_keep_smaller.get(),
+            'conv_auto_grayscale': self.var_conv_auto_grayscale.get(),
+            'conv_progressive_jpeg': self.var_conv_progressive_jpeg.get(),
             'jpeg_qlty': _to_int(self.sp_jpeg_qlty.get(), 80),
             'webp_qlty': _to_int(self.sp_webp_qlty.get(), 80),
             'keep_smaller': self.var_keep_smaller.get(),
@@ -3099,6 +3660,7 @@ class CompressApp:
             'filter_small': self.var_filter_small.get(),
             'small_threshold_kb': max(0, _to_int(self.sp_small_kb.get(), 50)),
             'protect_cover': self.var_protect_cover.get(),
+            'protect_transparent': self.var_protect_transparent.get(),
             'panel_states': dict(getattr(self, 'panel_states', {}))
         }
         saved_via_bk = False
@@ -3134,14 +3696,18 @@ class CompressApp:
 
         w, h = 0, 0
         is_animated = False
+        has_transparency = False
         if data:
             try:
                 with Image.open(BytesIO(data)) as tmp_img:
                     w, h = tmp_img.size
-                    is_animated = bool(getattr(tmp_img, 'is_animated', False) and getattr(tmp_img, 'n_frames', 1) > 1)
-                    exif = tmp_img.getexif()
-                    if exif and exif.get(0x0112) in (5, 6, 7, 8):
-                        w, h = h, w
+                    is_animated = bool(getattr(tmp_img, 'is_animated', False))
+                    has_transparency = bool(_image_has_transparency(tmp_img))
+                    fmt_upper = (tmp_img.format or ext).upper()
+                    if fmt_upper in _EXIF_ORIENT_FORMATS and ('exif' in tmp_img.info or fmt_upper in ('TIFF', 'TIF')):
+                        exif = tmp_img.getexif()
+                        if exif and exif.get(0x0112) in (5, 6, 7, 8):
+                            w, h = h, w
             except Exception:
                 pass
 
@@ -3159,7 +3725,68 @@ class CompressApp:
             'rotate': 0,
             'is_cover': (img_id in cover_ids or href in cover_hrefs),
             'is_animated': is_animated,
+            'has_transparency': has_transparency,
+            '_fn_low': filename.lower(),
+            '_href_low': href.lower(),
+            '_res_str': f"{w}×{h}" if (w > 0 and h > 0) else "—",
+            '_size_str': format_bytes(size),
         }
+
+    @staticmethod
+    def _format_status_badges(img):
+        """生成表格状态/旋转列文本（供整表刷新与单行原地旋转更新共用）"""
+        rot = img.get('rotate', 0) % 360
+        badges = []
+        if img.get('is_cover'):
+            badges.append("封面")
+        if img.get('is_animated'):
+            badges.append("动图")
+        if img.get('has_transparency'):
+            badges.append("透明")
+        if rot == 90:
+            badges.append("↻ 90°")
+        elif rot == 180:
+            badges.append("180°")
+        elif rot == 270:
+            badges.append("↺ 90°")
+        elif rot != 0:
+            badges.append(f"↻ {rot}°")
+        return " · ".join(badges)
+
+    def _rebuild_image_caches(self):
+        """单次遍历预计算跨目录重名计数与固定汇总指标，避免筛选/点选时重复扫描"""
+        name_counts = {}
+        cover_cnt = 0
+        anim_cnt = 0
+        trans_cnt = 0
+        for img in self.images:
+            fn_low = img.get('_fn_low')
+            if fn_low is None:
+                fn_low = img['filename'].lower()
+                img['_fn_low'] = fn_low
+            if '_href_low' not in img:
+                img['_href_low'] = img['href'].lower()
+            if '_res_str' not in img:
+                w, h = img.get('width', 0), img.get('height', 0)
+                img['_res_str'] = f"{w}×{h}" if (w > 0 and h > 0) else "—"
+            if '_size_str' not in img:
+                img['_size_str'] = format_bytes(img['size'])
+            name_counts[fn_low] = name_counts.get(fn_low, 0) + 1
+            if img.get('is_cover'):
+                cover_cnt += 1
+            if img.get('is_animated'):
+                anim_cnt += 1
+            if img.get('has_transparency'):
+                trans_cnt += 1
+        self._name_counts = name_counts
+        self._cached_cover_cnt = cover_cnt
+        self._cached_anim_cnt = anim_cnt
+        self._cached_trans_cnt = trans_cnt
+        self._cache_images_sig = (id(self.images), len(self.images))
+
+    def _ensure_image_caches(self):
+        if getattr(self, '_cache_images_sig', None) != (id(self.images), len(self.images)):
+            self._rebuild_image_caches()
 
     def init_data(self):
         """遍历电子书位图资源，仅解析文件头获取分辨率与动图标识，避免启动时全图解码"""
@@ -3178,6 +3805,78 @@ class CompressApp:
                     print(f"读取图片 {img_id} 失败: {e}")
         except Exception as iter_err:
             print(f"遍历电子书图片失败: {iter_err}")
+        self._rebuild_image_caches()
+
+    def _start_init_load(self):
+        """非阻塞增量启动加载：小书同步秒开，大图册按批次异步加载并实时更新状态栏，避免建窗前白屏卡顿"""
+        if self.bk is None:
+            return
+        self.images.clear()
+        cover_hrefs, cover_ids, _, _ = self._get_cover_hrefs_and_ids()
+        pending = []
+        try:
+            for img_id, raw_href, mime in self.bk.image_iter():
+                if mime == 'image/svg+xml' or raw_href.lower().endswith('.svg'):
+                    continue
+                pending.append((img_id, raw_href))
+        except Exception as iter_err:
+            print(f"遍历电子书图片失败: {iter_err}")
+            self.refresh_tree()
+            return
+
+        if len(pending) <= 40 or self.root is None:
+            for img_id, raw_href in pending:
+                try:
+                    self.images.append(self._build_image_record(img_id, raw_href, cover_hrefs, cover_ids))
+                except Exception as e:
+                    print(f"读取图片 {img_id} 失败: {e}")
+            self._rebuild_image_caches()
+            self.refresh_tree()
+            return
+
+        self._is_loading_images = True
+        self._init_pending_items = pending
+        self._init_cover_info = (cover_hrefs, cover_ids)
+        self._init_load_index = 0
+        self._set_ui_enabled(False)
+        if hasattr(self, 'lbl_status'):
+            self.lbl_status.config(text=f"正在加载图片列表 (0/{len(pending)})...")
+        self._init_load_job = self.root.after(1, self._load_init_chunk)
+
+    def _load_init_chunk(self):
+        self._init_load_job = None
+        if self._is_cancelled or not self._init_pending_items:
+            self._is_loading_images = False
+            return
+        pending = self._init_pending_items
+        cover_hrefs, cover_ids = self._init_cover_info
+        total = len(pending)
+        idx = self._init_load_index
+        deadline = time.monotonic() + INIT_LOAD_TIME_BUDGET_S
+        loaded_in_chunk = 0
+        while idx < total:
+            img_id, raw_href = pending[idx]
+            try:
+                self.images.append(self._build_image_record(img_id, raw_href, cover_hrefs, cover_ids))
+            except Exception as e:
+                print(f"读取图片 {img_id} 失败: {e}")
+            idx += 1
+            loaded_in_chunk += 1
+            if loaded_in_chunk >= 1 and time.monotonic() >= deadline:
+                break
+        self._init_load_index = idx
+        if idx < total:
+            if hasattr(self, 'lbl_status'):
+                self.lbl_status.config(text=f"正在加载图片列表 ({idx}/{total})...")
+            if not self._is_cancelled and self.root is not None:
+                self._init_load_job = self.root.after(1, self._load_init_chunk)
+        else:
+            self._init_pending_items = None
+            self._init_cover_info = None
+            self._is_loading_images = False
+            self._rebuild_image_caches()
+            self._set_ui_enabled(True)
+            self.refresh_tree()
 
     def _refresh_images_incremental(self, inplace_ids, renamed_id_map):
         """
@@ -3211,6 +3910,7 @@ class CompressApp:
             if len(seen_final_ids) != len(new_images):
                 raise RuntimeError("增量刷新检测到重复 ID，回退全量扫描")
             self.images = new_images
+            self._rebuild_image_caches()
         except Exception as inc_err:
             print(f"增量刷新图片列表失败，回退全量刷新: {inc_err}")
             self.init_data()
@@ -3256,6 +3956,14 @@ class CompressApp:
         def _on_escape(event):
             if event.widget is not None and event.widget.winfo_toplevel() != self.root:
                 return None
+            if _is_text_input_widget(event.widget):
+                if event.widget is getattr(self, 'entry_search', None) and self.var_search.get():
+                    self._clear_search_now()
+                    return "break"
+                return None
+            if hasattr(self, 'var_search') and self.var_search.get():
+                self._clear_search_now()
+                return "break"
             self.cancel_all_changes()
             return "break"
 
@@ -3298,6 +4006,10 @@ class CompressApp:
         cb_protect_cover = ttk.Checkbutton(inner_filter_top, text="保护封面", variable=self.var_protect_cover, command=self.apply_filter)
         cb_protect_cover.pack(side=tk.LEFT, padx=(10, 4))
 
+        self.var_protect_transparent = tk.BooleanVar(value=self.prefs.get('protect_transparent', False))
+        cb_protect_transparent = ttk.Checkbutton(inner_filter_top, text="保护透明图", variable=self.var_protect_transparent, command=self.apply_filter)
+        cb_protect_transparent.pack(side=tk.LEFT, padx=4)
+
         btn_rev = ttk.Button(inner_filter_top, text="反 选", command=self.select_reverse, width=6)
         btn_rev.pack(side=tk.RIGHT, padx=4)
         btn_all = ttk.Button(inner_filter_top, text="全 选", command=self.select_all, width=6)
@@ -3330,8 +4042,15 @@ class CompressApp:
                 return
             if self.var_search.get():
                 self.var_search.set("")
+                if self._search_job and self.root:
+                    try:
+                        self.root.after_cancel(self._search_job)
+                    except Exception:
+                        pass
+                    self._search_job = None
                 self.apply_filter()
 
+        self._clear_search_now = _clear_search
         btn_clear_search = ttk.Button(inner_filter_bot, text="×", command=_clear_search, width=2)
         btn_clear_search.pack(side=tk.LEFT, padx=(0, 12))
 
@@ -3347,7 +4066,7 @@ class CompressApp:
         ttk.Label(inner_filter_bot, text="KB)").pack(side=tk.LEFT, padx=(2, 4))
 
         self._managed_widgets.extend([
-            cb_jpg, cb_png, cb_webp, cb_other, cb_filter_small, cb_protect_cover,
+            cb_jpg, cb_png, cb_webp, cb_other, cb_filter_small, cb_protect_cover, cb_protect_transparent,
             btn_rev, btn_all, self.entry_search, btn_clear_search, self.sp_small_kb
         ])
 
@@ -3386,31 +4105,47 @@ class CompressApp:
             selectmode="extended"
         )
         self.tree.heading('Name', text='文件名称', command=lambda: self.toggle_sort('Name'))
-        self.tree.column('Name', minwidth=140, anchor='w')
+        self.tree.column('Name', minwidth=self._sc(140), anchor='w')
         self.tree.heading('Format', text='格式', command=lambda: self.toggle_sort('Format'))
-        self.tree.column('Format', minwidth=55, anchor='center')
+        self.tree.column('Format', minwidth=self._sc(55), anchor='center')
         self.tree.heading('Resolution', text='分辨率', command=lambda: self.toggle_sort('Resolution'))
-        self.tree.column('Resolution', minwidth=85, anchor='center')
+        self.tree.column('Resolution', minwidth=self._sc(85), anchor='center')
         self.tree.heading('Size', text='体积', command=lambda: self.toggle_sort('Size'))
-        self.tree.column('Size', minwidth=75, anchor='e')
+        self.tree.column('Size', minwidth=self._sc(75), anchor='center')
         self.tree.heading('Status', text='状态/旋转')
-        self.tree.column('Status', minwidth=75, anchor='center')
+        self.tree.column('Status', minwidth=self._sc(75), anchor='center')
+
+        def _apply_tree_widths(w):
+            self._tree_resize_job = None
+            if not self.tree.winfo_exists():
+                return
+            name_w = int(w * 0.40)
+            fmt_w = max(55, int(w * 0.11))
+            res_w = max(85, int(w * 0.17))
+            size_w = max(75, int(w * 0.15))
+            status_w = max(75, w - name_w - fmt_w - res_w - size_w)
+
+            self.tree.column('Name', width=name_w)
+            self.tree.column('Format', width=fmt_w)
+            self.tree.column('Resolution', width=res_w)
+            self.tree.column('Size', width=size_w)
+            self.tree.column('Status', width=status_w)
 
         def _on_tree_resize(event):
             w = event.width
             if getattr(self.tree, '_last_width', None) != w and w > 120:
+                first_layout = (getattr(self.tree, '_last_width', None) is None)
                 self.tree._last_width = w
-                name_w = int(w * 0.40)
-                fmt_w = max(55, int(w * 0.11))
-                res_w = max(85, int(w * 0.17))
-                size_w = max(75, int(w * 0.15))
-                status_w = max(75, w - name_w - fmt_w - res_w - size_w)
-
-                self.tree.column('Name', width=name_w)
-                self.tree.column('Format', width=fmt_w)
-                self.tree.column('Resolution', width=res_w)
-                self.tree.column('Size', width=size_w)
-                self.tree.column('Status', width=status_w)
+                if self._tree_resize_job and self.root:
+                    try:
+                        self.root.after_cancel(self._tree_resize_job)
+                    except Exception:
+                        pass
+                    self._tree_resize_job = None
+                if first_layout:
+                    _apply_tree_widths(w)
+                elif not self._is_cancelled and self.root:
+                    self._tree_resize_job = self.root.after(25, lambda cur_w=w: _apply_tree_widths(cur_w))
 
         self.tree.bind('<Configure>', _on_tree_resize)
         self.tree.tag_configure('even', background=self.theme['stripe_even'])
@@ -3510,15 +4245,8 @@ class CompressApp:
         self.action_frame = ttk.Frame(parent)
         self.action_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=5)
 
-        self.btn_run = ttk.Button(self.action_frame, text="🚀 执 行 处 理", command=self.run_process, style="Accent.TButton")
+        self.btn_run = ttk.Button(self.action_frame, text="🚀 执 行 处 理", command=self._on_run_button_click, style="Accent.TButton")
         self.btn_run.pack(fill=tk.X, expand=True, ipady=8)
-
-        self.btn_stop_batch = ttk.Button(
-            self.action_frame,
-            text="⏹ 停止当前批次（保留此前已提交修改）",
-            command=self.stop_current_batch,
-            style="Stop.TButton"
-        )
 
         self.btn_cancel_all = ttk.Button(
             self.action_frame,
@@ -3530,8 +4258,9 @@ class CompressApp:
 
         scroll_container = ttk.Frame(parent)
         scroll_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self._right_scroll_container = scroll_container
 
-        canvas = tk.Canvas(scroll_container, bg=self.bg_color, highlightthickness=0, borderwidth=0, width=340)
+        canvas = tk.Canvas(scroll_container, bg=self.bg_color, highlightthickness=0, borderwidth=0, width=self._sc(340))
         self._right_canvas = canvas
 
         options_frame = ttk.Frame(canvas)
@@ -3542,7 +4271,9 @@ class CompressApp:
             if canvas.winfo_exists():
                 bbox = canvas.bbox("all")
                 canvas.configure(scrollregion=bbox)
-                if bbox and (bbox[3] - bbox[1]) <= canvas.winfo_height():
+                content_h = (bbox[3] - bbox[1]) if bbox else 0
+                self._right_content_height = content_h
+                if bbox and content_h <= canvas.winfo_height():
                     canvas.yview_moveto(0)
 
         def _on_frame_configure(event):
@@ -3558,6 +4289,7 @@ class CompressApp:
         def _update_canvas_width(w):
             if canvas.winfo_exists():
                 canvas.itemconfig(canvas_window, width=w)
+                _update_scroll_region()
 
         def _on_canvas_configure(event):
             w = event.width
@@ -3571,7 +4303,8 @@ class CompressApp:
                     self._resize_job = None
                 if not self._is_cancelled:
                     self._resize_job = self.root.after(15, lambda: _update_canvas_width(w))
-            _update_scroll_region()
+            else:
+                _on_frame_configure(event)
 
         options_frame.bind("<Configure>", _on_frame_configure)
         canvas.bind("<Configure>", _on_canvas_configure)
@@ -3585,10 +4318,28 @@ class CompressApp:
                         return
                 except Exception:
                     pass
-            bbox = canvas.bbox("all")
-            if not bbox:
+            # 仅当鼠标指针实际位于右侧参数滚动容器内时才响应滚轮，彻底避免与左侧 Treeview 串扰
+            try:
+                target_w = self.root.winfo_containing(event.x_root, event.y_root)
+            except Exception:
+                target_w = None
+            in_right = False
+            cur_w = target_w
+            while cur_w is not None:
+                if cur_w is scroll_container or cur_w is canvas:
+                    in_right = True
+                    break
+                cur_w = getattr(cur_w, 'master', None)
+            if not in_right:
                 return
-            if (bbox[3] - bbox[1]) <= canvas.winfo_height():
+            content_h = self._right_content_height
+            if content_h <= 0:
+                bbox = canvas.bbox("all")
+                if not bbox:
+                    return
+                content_h = bbox[3] - bbox[1]
+                self._right_content_height = content_h
+            if content_h <= canvas.winfo_height():
                 canvas.yview_moveto(0)
                 return
 
@@ -3606,18 +4357,9 @@ class CompressApp:
                         step = -1 if event.delta > 0 else 1
                     canvas.yview_scroll(step, "units")
 
-        def _bind_mousewheel(_event):
-            canvas.bind_all("<MouseWheel>", _on_mousewheel)
-            canvas.bind_all("<Button-4>", _on_mousewheel)
-            canvas.bind_all("<Button-5>", _on_mousewheel)
-
-        def _unbind_mousewheel(_event):
-            canvas.unbind_all("<MouseWheel>")
-            canvas.unbind_all("<Button-4>")
-            canvas.unbind_all("<Button-5>")
-
-        canvas.bind("<Enter>", _bind_mousewheel)
-        canvas.bind("<Leave>", _unbind_mousewheel)
+        self.root.bind("<MouseWheel>", _on_mousewheel, add="+")
+        self.root.bind("<Button-4>", _on_mousewheel, add="+")
+        self.root.bind("<Button-5>", _on_mousewheel, add="+")
         canvas.pack(fill=tk.BOTH, expand=True)
 
         # 1. 格式转化（展开即启用，折叠即关闭）
@@ -3625,18 +4367,30 @@ class CompressApp:
         inner_conv.columnconfigure(0, weight=1)
         inner_conv.columnconfigure(1, weight=0)
 
+        def _sanitize_choice(raw_val, allowed, default_val):
+            return raw_val if raw_val in allowed else default_val
+
+        def _sanitize_level_str(raw_val, default_val='2级'):
+            try:
+                lv = int(str(raw_val).replace("级", "").strip())
+                if 0 <= lv <= 9:
+                    return f"{lv}级"
+            except Exception:
+                pass
+            return default_val
+
         ttk.Label(inner_conv, text="目标图片格式:").grid(row=0, column=0, sticky=tk.W, pady=5)
         self.combo_conv = ttk.Combobox(inner_conv, values=["JPEG", "PNG", "WEBP"], state="readonly", width=10)
-        self.combo_conv.set(self.prefs.get('combo_conv', 'JPEG'))
+        self.combo_conv.set(_sanitize_choice(self.prefs.get('combo_conv', 'JPEG'), ("JPEG", "PNG", "WEBP"), 'JPEG'))
         self.combo_conv.grid(row=0, column=1, sticky=tk.E, pady=5, padx=(5, 0))
         self.combo_conv.bind('<<ComboboxSelected>>', lambda e: self.update_states())
 
-        self.var_conv_type = tk.StringVar(value=self.prefs.get('conv_type', 'quality'))
+        self.var_conv_type = tk.StringVar(value=_sanitize_choice(self.prefs.get('conv_type', 'quality'), ('quality', 'lossless'), 'quality'))
         self.rb_conv_lossless = ttk.Radiobutton(inner_conv, text="无损转换", variable=self.var_conv_type, value="lossless", command=self.update_states)
         self.rb_conv_lossless.grid(row=1, column=0, sticky=tk.W, pady=5)
 
         self.combo_conv_lossless_level = ttk.Combobox(inner_conv, values=[f"{i}级" for i in range(10)], state="readonly", width=10)
-        self.combo_conv_lossless_level.set(self.prefs.get('conv_lossless_lvl', '2级'))
+        self.combo_conv_lossless_level.set(_sanitize_level_str(self.prefs.get('conv_lossless_lvl', '2级')))
         self.combo_conv_lossless_level.grid(row=1, column=1, sticky=tk.E, pady=5, padx=(5, 0))
 
         self.rb_conv_qlty = ttk.Radiobutton(inner_conv, text="质量压缩", variable=self.var_conv_type, value="quality", command=self.update_states)
@@ -3653,6 +4407,22 @@ class CompressApp:
             variable=self.var_conv_keep_smaller
         )
         self.chk_conv_keep_smaller.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(6, 2))
+
+        self.var_conv_auto_grayscale = tk.BooleanVar(value=self.prefs.get('conv_auto_grayscale', False))
+        self.chk_conv_auto_grayscale = ttk.Checkbutton(
+            inner_conv,
+            text="黑白/灰度图自动降色",
+            variable=self.var_conv_auto_grayscale
+        )
+        self.chk_conv_auto_grayscale.grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(2, 2))
+
+        self.var_conv_progressive_jpeg = tk.BooleanVar(value=self.prefs.get('conv_progressive_jpeg', False))
+        self.chk_conv_progressive_jpeg = ttk.Checkbutton(
+            inner_conv,
+            text="渐进式 JPEG (Progressive，通常更小)",
+            variable=self.var_conv_progressive_jpeg
+        )
+        self.chk_conv_progressive_jpeg.grid(row=5, column=0, columnspan=2, sticky=tk.W, pady=(2, 2))
 
         # 2. 质量压缩（展开即启用，可与图片缩放同时展开）
         inner_qlty = self._create_collapsible(options_frame, "质量压缩", "panel_qlty", mode_group='quality')
@@ -3686,7 +4456,7 @@ class CompressApp:
         inner_scale.columnconfigure(0, weight=1)
         inner_scale.columnconfigure(1, weight=0)
 
-        self.var_scale_type = tk.StringVar(value=self.prefs.get('scale_type', 'percent'))
+        self.var_scale_type = tk.StringVar(value=_sanitize_choice(self.prefs.get('scale_type', 'percent'), ('percent', 'width', 'height', 'max_edge'), 'percent'))
 
         self.rb_scale_percent = ttk.Radiobutton(inner_scale, text="按百分比缩放", variable=self.var_scale_type, value="percent", command=self.update_states)
         self.rb_scale_percent.grid(row=0, column=0, sticky=tk.W, pady=4)
@@ -3727,7 +4497,7 @@ class CompressApp:
 
         ttk.Label(inner_adv, text="无损压缩级别:").grid(row=0, column=0, sticky=tk.W, pady=5)
         self.combo_adv_lossless = ttk.Combobox(inner_adv, values=[f"{i}级" for i in range(10)], state="readonly", width=10)
-        self.combo_adv_lossless.set(self.prefs.get('lossless_lvl', '2级'))
+        self.combo_adv_lossless.set(_sanitize_level_str(self.prefs.get('lossless_lvl', '2级')))
         self.combo_adv_lossless.grid(row=0, column=1, sticky=tk.E, padx=(5, 0))
 
         initial_depth_val = bool(self.prefs.get('depth_cmp', False))
@@ -3756,16 +4526,23 @@ class CompressApp:
 
         rename_sub = ttk.Frame(inner_meta)
         rename_sub.grid(row=2, column=0, sticky=tk.EW, pady=(6, 2), padx=(18, 0))
-        ttk.Label(rename_sub, text="前缀:").pack(side=tk.LEFT, padx=(0, 4))
+        rename_sub.columnconfigure(1, weight=1)
+        ttk.Label(rename_sub, text="前缀:").grid(row=0, column=0, sticky=tk.W, padx=(0, 4))
         self.var_rename_prefix = tk.StringVar(value=_sanitize_rename_prefix(self.prefs.get('rename_prefix', 'p')))
         self.entry_rename_prefix = ttk.Entry(rename_sub, textvariable=self.var_rename_prefix, width=8)
-        self.entry_rename_prefix.pack(side=tk.LEFT, padx=(0, 8))
-        self.btn_preview_rename = ttk.Button(rename_sub, text="👁 预览重命名", command=self.preview_rename_plan)
-        self.btn_preview_rename.pack(side=tk.RIGHT)
+        self.entry_rename_prefix.grid(row=0, column=1, sticky=tk.W, padx=(0, 8))
+        self.btn_preview_rename = ttk.Button(
+            rename_sub,
+            text="🔍 预览重命名",
+            command=self.preview_rename_plan,
+            style="Compact.TButton"
+        )
+        self.btn_preview_rename.grid(row=0, column=2, sticky=tk.E)
 
         self._managed_widgets.extend([
             self.combo_conv, self.rb_conv_lossless, self.combo_conv_lossless_level,
             self.rb_conv_qlty, self.sp_conv_qlty, self.chk_conv_keep_smaller,
+            self.chk_conv_auto_grayscale, self.chk_conv_progressive_jpeg,
             self.sp_jpeg_qlty, self.sp_webp_qlty,
             chk_keep_smaller, chk_auto_grayscale, chk_progressive_jpeg,
             self.rb_scale_percent, self.sp_scale_percent, self.rb_scale_width, self.sp_scale_width,
@@ -3807,6 +4584,8 @@ class CompressApp:
                 self.rb_conv_qlty.state(['!disabled'])
                 self.combo_conv_lossless_level.config(state="disabled")
                 self.sp_conv_qlty.config(state="normal", to=95)
+                self.chk_conv_auto_grayscale.state(['!disabled'])
+                self.chk_conv_progressive_jpeg.state(['!disabled'])
                 try:
                     if int(self.sp_conv_qlty.get().strip()) > 95:
                         self.sp_conv_qlty.set(95)
@@ -3818,22 +4597,29 @@ class CompressApp:
                 self.rb_conv_qlty.state(['disabled'])
                 self.combo_conv_lossless_level.config(state="readonly")
                 self.sp_conv_qlty.config(state="disabled")
+                self.chk_conv_auto_grayscale.state(['disabled'])
+                self.chk_conv_progressive_jpeg.state(['disabled'])
             else:  # WEBP
                 self.rb_conv_lossless.state(['!disabled'])
                 self.rb_conv_qlty.state(['!disabled'])
                 self.sp_conv_qlty.config(to=100)
+                self.chk_conv_progressive_jpeg.state(['disabled'])
                 if self.var_conv_type.get() == "lossless":
                     self.combo_conv_lossless_level.config(state="readonly")
                     self.sp_conv_qlty.config(state="disabled")
+                    self.chk_conv_auto_grayscale.state(['disabled'])
                 else:
                     self.combo_conv_lossless_level.config(state="disabled")
                     self.sp_conv_qlty.config(state="normal")
+                    self.chk_conv_auto_grayscale.state(['!disabled'])
         else:
             self.rb_conv_lossless.state(['disabled'])
             self.rb_conv_qlty.state(['disabled'])
             self.combo_conv_lossless_level.config(state="disabled")
             self.sp_conv_qlty.config(state="disabled")
             self.chk_conv_keep_smaller.state(['disabled'])
+            self.chk_conv_auto_grayscale.state(['disabled'])
+            self.chk_conv_progressive_jpeg.state(['disabled'])
 
         if self._is_panel_open('panel_scale'):
             stype = self.var_scale_type.get()
@@ -3897,7 +4683,7 @@ class CompressApp:
                 self.tree.heading(c, text=f"{base_title} ▲")
             else:
                 self.tree.heading(c, text=base_title)
-        self.refresh_tree()
+        self.refresh_tree(reorder_only=True)
 
     def toggle_size_sort(self):
         """兼容入口：点击体积表头切换排序"""
@@ -3913,25 +4699,65 @@ class CompressApp:
     def _update_status_bar(self, visible_count=None):
         if not hasattr(self, 'lbl_status'):
             return
+        self._ensure_image_caches()
         total_cnt = len(self.images)
         if visible_count is None:
             visible_count = len(self.tree.get_children())
-        sel_imgs = [img for img in self.images if img['selected']]
-        sel_cnt = len(sel_imgs)
-        sel_bytes = sum(img['size'] for img in sel_imgs)
-        cover_cnt = sum(1 for img in self.images if img.get('is_cover'))
-        anim_cnt = sum(1 for img in self.images if img.get('is_animated'))
+        sel_cnt = 0
+        sel_bytes = 0
+        for img in self.images:
+            if img['selected']:
+                sel_cnt += 1
+                sel_bytes += img['size']
+        cover_cnt = self._cached_cover_cnt
+        anim_cnt = self._cached_anim_cnt
+        trans_cnt = self._cached_trans_cnt
         extra = []
         if cover_cnt:
             extra.append(f"封面 {cover_cnt}")
         if anim_cnt:
             extra.append(f"动图 {anim_cnt}")
+        if trans_cnt:
+            extra.append(f"透明 {trans_cnt}")
         extra_str = f" · {' / '.join(extra)}" if extra else ""
         self.lbl_status.config(
             text=f"共 {total_cnt} 张（显示 {visible_count} 张{extra_str}）   |   已选 {sel_cnt} 张 · {format_bytes(sel_bytes)}"
         )
 
-    def refresh_tree(self):
+    def _sort_visible_pairs(self, visible_items):
+        if self._sort_col and self._sort_order in ('desc', 'asc'):
+            rev = (self._sort_order == 'desc')
+            if self._sort_col == 'Size':
+                visible_items.sort(key=lambda pair: pair[1]['size'], reverse=rev)
+            elif self._sort_col == 'Resolution':
+                visible_items.sort(key=lambda pair: (pair[1].get('width', 0) * pair[1].get('height', 0), pair[1].get('width', 0)), reverse=rev)
+            elif self._sort_col == 'Name':
+                visible_items.sort(key=lambda pair: (pair[1].get('_fn_low', pair[1]['filename'].lower()), pair[1].get('_href_low', pair[1]['href'].lower())), reverse=rev)
+            elif self._sort_col == 'Format':
+                visible_items.sort(key=lambda pair: (pair[1]['format'], pair[1].get('_fn_low', pair[1]['filename'].lower())), reverse=rev)
+
+    def refresh_tree(self, reorder_only=False):
+        self._ensure_image_caches()
+        if reorder_only:
+            cur_iids = self.tree.get_children()
+            if cur_iids:
+                try:
+                    visible_items = [(int(iid), self.images[int(iid)]) for iid in cur_iids]
+                except (ValueError, IndexError):
+                    visible_items = None
+                if visible_items is not None:
+                    if self._sort_col and self._sort_order in ('desc', 'asc'):
+                        self._sort_visible_pairs(visible_items)
+                    else:
+                        visible_items.sort(key=lambda pair: pair[0])
+                    for display_idx, (idx, _img) in enumerate(visible_items):
+                        iid = str(idx)
+                        self.tree.move(iid, '', display_idx)
+                        stripe_tag = 'even' if display_idx % 2 == 0 else 'odd'
+                        self.tree.item(iid, tags=(iid, stripe_tag))
+                    self._update_status_bar(visible_count=len(visible_items))
+                    return
+
         self._is_refreshing = True
         self.tree.delete(*self.tree.get_children())
 
@@ -3948,17 +4774,16 @@ class CompressApp:
         filter_small = self.var_filter_small.get()
         small_threshold = self._get_small_threshold_bytes()
         protect_cover = self.var_protect_cover.get()
+        protect_transparent = self.var_protect_transparent.get()
         search_kw = self.var_search.get().strip().lower() if hasattr(self, 'var_search') else ""
-
-        # 统计重名 basename，仅对跨目录同名文件展示相对子路径以清晰区分
-        name_counts = {}
-        for img in self.images:
-            fn_low = img['filename'].lower()
-            name_counts[fn_low] = name_counts.get(fn_low, 0) + 1
+        name_counts = self._name_counts
 
         visible_items = []
         for idx, img in enumerate(self.images):
             if protect_cover and img.get('is_cover'):
+                img['selected'] = False
+                continue
+            if protect_transparent and img.get('has_transparency'):
                 img['selected'] = False
                 continue
             if filter_small and img['size'] < small_threshold:
@@ -3971,49 +4796,26 @@ class CompressApp:
             elif not allow_other:
                 img['selected'] = False
                 continue
-            if search_kw and (search_kw not in img['filename'].lower() and search_kw not in img['href'].lower()):
+            if search_kw and (search_kw not in img['_fn_low'] and search_kw not in img['_href_low']):
                 img['selected'] = False
                 continue
             visible_items.append((idx, img))
 
-        if self._sort_col and self._sort_order in ('desc', 'asc'):
-            rev = (self._sort_order == 'desc')
-            if self._sort_col == 'Size':
-                visible_items.sort(key=lambda pair: pair[1]['size'], reverse=rev)
-            elif self._sort_col == 'Resolution':
-                visible_items.sort(key=lambda pair: (pair[1].get('width', 0) * pair[1].get('height', 0), pair[1].get('width', 0)), reverse=rev)
-            elif self._sort_col == 'Name':
-                visible_items.sort(key=lambda pair: (pair[1]['filename'].lower(), pair[1]['href'].lower()), reverse=rev)
-            elif self._sort_col == 'Format':
-                visible_items.sort(key=lambda pair: (pair[1]['format'], pair[1]['filename'].lower()), reverse=rev)
+        self._sort_visible_pairs(visible_items)
 
         to_select = []
         for display_idx, (idx, img) in enumerate(visible_items):
-            disp_name = img['href'] if name_counts.get(img['filename'].lower(), 0) > 1 else img['filename']
-            w, h = img.get('width', 0), img.get('height', 0)
-            res_str = f"{w}×{h}" if (w > 0 and h > 0) else "—"
-            size_str = format_bytes(img['size'])
-            rot = img['rotate'] % 360
-            badges = []
-            if img.get('is_cover'):
-                badges.append("封面")
-            if img.get('is_animated'):
-                badges.append("动图")
-            if rot == 90:
-                badges.append("↻ 90°")
-            elif rot == 180:
-                badges.append("180°")
-            elif rot == 270:
-                badges.append("↺ 90°")
-            elif rot != 0:
-                badges.append(f"↻ {rot}°")
-            status_str = " · ".join(badges)
-
+            disp_name = img['href'] if name_counts.get(img['_fn_low'], 0) > 1 else img['filename']
+            res_str = img['_res_str']
+            size_str = img['_size_str']
+            status_str = self._format_status_badges(img)
+            iid = str(idx)
             stripe_tag = 'even' if display_idx % 2 == 0 else 'odd'
             item = self.tree.insert(
                 '', tk.END,
+                iid=iid,
                 values=(disp_name, img['format'], res_str, size_str, status_str),
-                tags=(str(idx), stripe_tag)
+                tags=(iid, stripe_tag)
             )
             if img['selected']:
                 to_select.append(item)
@@ -4031,7 +4833,10 @@ class CompressApp:
 
         selected_items = set(self.tree.selection())
         for item in self.tree.get_children():
-            idx = int(self.tree.item(item, 'tags')[0])
+            try:
+                idx = int(item)
+            except ValueError:
+                idx = int(self.tree.item(item, 'tags')[0])
             self.images[idx]['selected'] = (item in selected_items)
 
         self._update_status_bar()
@@ -4040,16 +4845,43 @@ class CompressApp:
     def select_all(self):
         if self._ui_disabled:
             return
-        self.tree.selection_set(self.tree.get_children())
-        self.on_tree_select(None)
+        children = self.tree.get_children()
+        self._is_refreshing = True
+        try:
+            self.tree.selection_set(children)
+            for item in children:
+                try:
+                    idx = int(item)
+                except ValueError:
+                    idx = int(self.tree.item(item, 'tags')[0])
+                self.images[idx]['selected'] = True
+        finally:
+            self._is_refreshing = False
+        self._update_status_bar(visible_count=len(children))
+        self.check_run_state()
 
     def select_reverse(self):
         if self._ui_disabled:
             return
+        children = self.tree.get_children()
         selected = set(self.tree.selection())
-        new_selection = [item for item in self.tree.get_children() if item not in selected]
-        self.tree.selection_set(new_selection)
-        self.on_tree_select(None)
+        new_selection = []
+        self._is_refreshing = True
+        try:
+            for item in children:
+                is_now_sel = (item not in selected)
+                if is_now_sel:
+                    new_selection.append(item)
+                try:
+                    idx = int(item)
+                except ValueError:
+                    idx = int(self.tree.item(item, 'tags')[0])
+                self.images[idx]['selected'] = is_now_sel
+            self.tree.selection_set(new_selection)
+        finally:
+            self._is_refreshing = False
+        self._update_status_bar(visible_count=len(children))
+        self.check_run_state()
 
     def apply_filter(self):
         if self._ui_disabled:
@@ -4059,10 +4891,18 @@ class CompressApp:
     def rotate_selected(self, angle):
         if self._ui_disabled:
             return
-        for item in self.tree.selection():
-            idx = int(self.tree.item(item, 'tags')[0])
-            self.images[idx]['rotate'] = 0 if angle == 0 else (self.images[idx]['rotate'] + angle) % 360
-        self.refresh_tree()
+        sel_items = self.tree.selection()
+        if not sel_items:
+            return
+        for item in sel_items:
+            try:
+                idx = int(item)
+            except ValueError:
+                idx = int(self.tree.item(item, 'tags')[0])
+            img = self.images[idx]
+            img['rotate'] = 0 if angle == 0 else (img['rotate'] + angle) % 360
+            self.tree.set(item, 'Status', self._format_status_badges(img))
+        self.check_run_state()
 
     def on_tree_double_click(self, event):
         if self._ui_disabled:
@@ -4070,11 +4910,15 @@ class CompressApp:
         item = self.tree.identify_row(event.y)
         if not item:
             return
-        tags = self.tree.item(item, 'tags')
-        if tags:
+        try:
+            idx = int(item)
+        except ValueError:
+            tags = self.tree.item(item, 'tags')
+            if not tags:
+                return
             idx = int(tags[0])
-            if 0 <= idx < len(self.images):
-                self.preview_image(self.images[idx])
+        if 0 <= idx < len(self.images):
+            self.preview_image(self.images[idx])
 
     def _collect_current_opts(self):
         """收集当前右侧面板参数，供批处理执行与即时预览试压共用"""
@@ -4130,8 +4974,14 @@ class CompressApp:
             'jpg_qlty': jpg_qlty,
             'webp_qlty': webp_qlty,
             'keep_smaller': self.var_keep_smaller.get(),
-            'auto_grayscale': self.var_auto_grayscale.get(),
-            'progressive_jpeg': bool(do_qlty and self.var_progressive_jpeg.get()),
+            'auto_grayscale': bool(
+                (do_qlty and self.var_auto_grayscale.get())
+                or (do_conv and self.var_conv_type.get() == 'quality' and self.var_conv_auto_grayscale.get())
+            ),
+            'progressive_jpeg': bool(
+                (do_qlty and self.var_progressive_jpeg.get())
+                or (do_conv and conv_target == 'JPEG' and self.var_conv_progressive_jpeg.get())
+            ),
 
             'do_scale': self._is_panel_open('panel_scale'),
             'scale_type': scale_type,
@@ -4153,8 +5003,8 @@ class CompressApp:
     def preview_image(self, img_info):
         """
         非模态可复用图片对比预览窗：
-        - 不锁死主窗口，可在右侧实时修改质量/缩放/位深参数后反复点击「按当前参数试压对比」；
-        - 支持「适应窗口」与「1:1 原尺寸细节（双画布拖拽同步平移）」一键切换；
+        - 异步后台解码原图与 ICC/CMYK 烘焙，双击大图立即弹出窗口不卡死主界面；
+        - 缓存左右图 PhotoImage，支持「适应窗口」与「1:1 原尺寸细节（预缓存+帧合并同步平移）」瞬切；
         - 双击左侧另一张图片自动复用同一预览窗刷新，批处理启动或关闭插件时自动清理。
         """
         if self.bk is None or self._ui_disabled:
@@ -4164,19 +5014,6 @@ class CompressApp:
             raw_data = self.bk.readfile(img_info['id'])
             if not raw_data:
                 return
-
-            with Image.open(BytesIO(raw_data)) as orig_img:
-                pw_raw, ph_raw = orig_img.size
-                if pw_raw * ph_raw > MAX_PIXELS:
-                    raise ValueError(f"图片尺寸超出预览安全上限 ({pw_raw}×{ph_raw} > {MAX_PIXELS} 像素)")
-                base_img = ImageOps.exif_transpose(orig_img)
-                base_img = convert_cmyk_to_rgb(base_img)
-                if base_img.mode in _HIGH_BIT_GRAY_MODES:
-                    base_img = _downscale_high_bit_gray_to_l(base_img)
-                base_img.load()
-
-            if img_info.get('rotate', 0):
-                base_img = base_img.rotate(-img_info['rotate'], expand=True)
 
             # 复用前先平滑关闭旧预览窗（避免孤儿轮询与多窗堆叠）
             old_ctrl = getattr(self, '_preview_controller', None)
@@ -4192,7 +5029,11 @@ class CompressApp:
                 except Exception:
                     pass
 
-            orig_w, orig_h = base_img.size
+            shown_rotate = img_info.get('rotate', 0) % 360
+            init_w = img_info.get('width', 0) or 0
+            init_h = img_info.get('height', 0) or 0
+            if shown_rotate in (90, 270) and init_w > 0 and init_h > 0:
+                init_w, init_h = init_h, init_w
             orig_bytes = len(raw_data)
 
             win = tk.Toplevel(self.root)
@@ -4202,8 +5043,15 @@ class CompressApp:
             self._preview_win = win
 
             def _prep_tk_img(pil_img, max_w, max_h, one_to_one=False):
-                if pil_img.mode in ('LA', 'PA') or (pil_img.mode in ('RGB', 'L') and _image_has_transparency(pil_img)):
+                if pil_img.mode in ('LA', 'PA') or (pil_img.mode in ('RGB', 'L', 'P') and _image_has_transparency(pil_img)):
                     src = pil_img.convert('RGBA')
+                elif pil_img.mode == 'LAB':
+                    src = convert_lab_to_rgb(pil_img)
+                elif pil_img.mode not in ('1', 'L', 'P', 'RGB', 'RGBA'):
+                    try:
+                        src = pil_img.convert('RGB')
+                    except Exception:
+                        src = pil_img.convert('RGBA')
                 else:
                     src = pil_img
                 w, h = src.size
@@ -4269,33 +5117,51 @@ class CompressApp:
                 badges.append("封面")
             if img_info.get('is_animated'):
                 badges.append("动图")
+            if img_info.get('has_transparency'):
+                badges.append("透明")
             badge_suffix = f"   |   标记: {'/'.join(badges)}" if badges else ""
-            info_str = f"文件名: {img_info['filename']}   |   分辨率: {orig_w} × {orig_h} px   |   体积: {format_bytes(orig_bytes)}   |   格式: {img_info['format']}{badge_suffix}"
+            res_init_str = f"{init_w} × {init_h} px" if (init_w > 0 and init_h > 0) else "解析中..."
+            info_str = f"文件名: {img_info['filename']}   |   分辨率: {res_init_str}   |   体积: {format_bytes(orig_bytes)}   |   格式: {img_info['format']}{badge_suffix}"
             lbl_info = ttk.Label(main_f, text=info_str, font=(self.os_font, 9), foreground=self.theme['fg_muted'])
             lbl_info.pack(pady=(0, 4))
 
-            lbl_cmp_stat = ttk.Label(main_f, text="", font=(self.os_font, 9, "bold"), foreground=self.theme['panel_active'])
+            lbl_cmp_stat = ttk.Label(main_f, text="⏳ 正在后台解码原图，请稍候...", font=(self.os_font, 9, "bold"), foreground=self.theme['panel_active'])
             lbl_cmp_stat.pack(pady=(0, 8))
 
             compare_state = {
                 'busy': False,
+                'loading_base': True,
                 'closed': False,
+                'load_job': None,
                 'poll_job': None,
+                'drag_jobs': [],
+                'unrotated_base_img': None,
                 'cmp_img': None,
                 'photo_orig': None,
                 'photo_cmp': None,
+                'orig_photo_cache': {},
+                'cmp_photo_cache': {},
+                'base_img': None,
+                'shown_rotate': shown_rotate,
+                'orig_size': (init_w, init_h),
             }
+            load_q = queue.Queue()
             cmp_q = queue.Queue()
 
             def _render_canvases():
-                if compare_state['closed'] or not win.winfo_exists():
+                if compare_state['closed'] or not win.winfo_exists() or compare_state['base_img'] is None:
                     return
                 one_to_one = (var_zoom_mode.get() == "100")
                 has_cmp = compare_state['cmp_img'] is not None
                 vp_w = 480 if has_cmp else 760
                 vp_h = 460 if has_cmp else 520
 
-                p_orig, (ow, oh), orig_capped = _prep_tk_img(base_img, vp_w, vp_h, one_to_one=one_to_one)
+                orig_key = (one_to_one, vp_w, vp_h, compare_state['shown_rotate'])
+                cached_orig = compare_state['orig_photo_cache'].get(orig_key)
+                if cached_orig is None:
+                    cached_orig = _prep_tk_img(compare_state['base_img'], vp_w, vp_h, one_to_one=one_to_one)
+                    compare_state['orig_photo_cache'][orig_key] = cached_orig
+                p_orig, (ow, oh), orig_capped = cached_orig
                 compare_state['photo_orig'] = p_orig
                 cw_l = vp_w if one_to_one else ow
                 ch_l = vp_h if one_to_one else oh
@@ -4304,14 +5170,21 @@ class CompressApp:
                 ox = max(0, (cw_l - ow) // 2)
                 oy = max(0, (ch_l - oh) // 2)
                 canvas_orig.create_image(ox, oy, anchor=tk.NW, image=p_orig)
-                canvas_orig.configure(scrollregion=(0, 0, max(cw_l, ow), max(ch_l, oh)))
+                sr_l = (max(cw_l, ow), max(ch_l, oh))
+                canvas_orig.configure(scrollregion=(0, 0, sr_l[0], sr_l[1]))
+                canvas_orig._sr_size = sr_l
                 if one_to_one:
                     canvas_orig.xview_moveto(0.0)
                     canvas_orig.yview_moveto(0.0)
 
                 cmp_capped = False
                 if has_cmp:
-                    p_cmp, (rw, rh), cmp_capped = _prep_tk_img(compare_state['cmp_img'], vp_w, vp_h, one_to_one=one_to_one)
+                    cmp_key = (one_to_one, vp_w, vp_h)
+                    cached_cmp = compare_state['cmp_photo_cache'].get(cmp_key)
+                    if cached_cmp is None:
+                        cached_cmp = _prep_tk_img(compare_state['cmp_img'], vp_w, vp_h, one_to_one=one_to_one)
+                        compare_state['cmp_photo_cache'][cmp_key] = cached_cmp
+                    p_cmp, (rw, rh), cmp_capped = cached_cmp
                     compare_state['photo_cmp'] = p_cmp
                     cw_r = vp_w if one_to_one else rw
                     ch_r = vp_h if one_to_one else rh
@@ -4320,7 +5193,9 @@ class CompressApp:
                     rx = max(0, (cw_r - rw) // 2)
                     ry = max(0, (ch_r - rh) // 2)
                     canvas_cmp.create_image(rx, ry, anchor=tk.NW, image=p_cmp)
-                    canvas_cmp.configure(scrollregion=(0, 0, max(cw_r, rw), max(ch_r, rh)))
+                    sr_r = (max(cw_r, rw), max(ch_r, rh))
+                    canvas_cmp.configure(scrollregion=(0, 0, sr_r[0], sr_r[1]))
+                    canvas_cmp._sr_size = sr_r
                     if one_to_one:
                         canvas_cmp.xview_moveto(0.0)
                         canvas_cmp.yview_moveto(0.0)
@@ -4357,22 +5232,78 @@ class CompressApp:
                     pass
 
             def _bind_sync_drag(src_canvas, dst_canvas):
-                def _on_press(ev):
-                    if var_zoom_mode.get() != "100":
+                drag_st = {
+                    'active': False, 'x': 0, 'y': 0, 'x0': 0.0, 'y0': 0.0,
+                    'sr_w': 1, 'sr_h': 1, 'max_fx': 0.0, 'max_fy': 0.0,
+                    'dst_max_fx': 0.0, 'dst_max_fy': 0.0, 'has_cmp': False,
+                    'pending_ev': None, 'job': None,
+                }
+
+                def _apply_drag():
+                    drag_st['job'] = None
+                    ev_xy = drag_st['pending_ev']
+                    if ev_xy is None or compare_state['closed'] or not src_canvas.winfo_exists():
                         return
-                    src_canvas.scan_mark(ev.x, ev.y)
-                    if compare_state['cmp_img'] is not None:
-                        dst_canvas.scan_mark(ev.x, ev.y)
+                    drag_st['pending_ev'] = None
+                    cur_x, cur_y = ev_xy
+                    max_fx = drag_st['max_fx']
+                    max_fy = drag_st['max_fy']
+                    new_x0 = max(0.0, min(max_fx, drag_st['x0'] - (cur_x - drag_st['x']) / float(drag_st['sr_w'])))
+                    new_y0 = max(0.0, min(max_fy, drag_st['y0'] - (cur_y - drag_st['y']) / float(drag_st['sr_h'])))
+                    src_canvas.xview_moveto(new_x0)
+                    src_canvas.yview_moveto(new_y0)
+                    if drag_st['has_cmp']:
+                        norm_x = (new_x0 / max_fx) if max_fx > 1e-6 else 0.0
+                        norm_y = (new_y0 / max_fy) if max_fy > 1e-6 else 0.0
+                        dst_canvas.xview_moveto(norm_x * drag_st['dst_max_fx'])
+                        dst_canvas.yview_moveto(norm_y * drag_st['dst_max_fy'])
+
+                def _on_press(ev):
+                    if var_zoom_mode.get() != "100" or compare_state['base_img'] is None:
+                        return
+                    drag_st['active'] = True
+                    drag_st['x'] = ev.x
+                    drag_st['y'] = ev.y
+                    sx0, sx1 = src_canvas.xview()
+                    sy0, sy1 = src_canvas.yview()
+                    drag_st['x0'] = sx0
+                    drag_st['y0'] = sy0
+                    sr_w, sr_h = getattr(src_canvas, '_sr_size', (1, 1))
+                    drag_st['sr_w'] = max(1, sr_w)
+                    drag_st['sr_h'] = max(1, sr_h)
+                    drag_st['max_fx'] = max(0.0, 1.0 - (sx1 - sx0))
+                    drag_st['max_fy'] = max(0.0, 1.0 - (sy1 - sy0))
+                    has_cmp = compare_state['cmp_img'] is not None
+                    drag_st['has_cmp'] = has_cmp
+                    if has_cmp:
+                        dx0, dx1 = dst_canvas.xview()
+                        dy0, dy1 = dst_canvas.yview()
+                        drag_st['dst_max_fx'] = max(0.0, 1.0 - (dx1 - dx0))
+                        drag_st['dst_max_fy'] = max(0.0, 1.0 - (dy1 - dy0))
 
                 def _on_drag(ev):
-                    if var_zoom_mode.get() != "100":
+                    if not drag_st['active'] or var_zoom_mode.get() != "100":
                         return
-                    src_canvas.scan_dragto(ev.x, ev.y, gain=1)
-                    if compare_state['cmp_img'] is not None:
-                        dst_canvas.scan_dragto(ev.x, ev.y, gain=1)
+                    drag_st['pending_ev'] = (ev.x, ev.y)
+                    if drag_st['job'] is None and not compare_state['closed']:
+                        drag_st['job'] = win.after(12, _apply_drag)
+
+                def _on_release(_ev):
+                    if not drag_st['active']:
+                        return
+                    drag_st['active'] = False
+                    if drag_st['job'] is not None:
+                        try:
+                            win.after_cancel(drag_st['job'])
+                        except Exception:
+                            pass
+                        drag_st['job'] = None
+                    _apply_drag()
 
                 src_canvas.bind("<ButtonPress-1>", _on_press)
                 src_canvas.bind("<B1-Motion>", _on_drag)
+                src_canvas.bind("<ButtonRelease-1>", _on_release)
+                compare_state['drag_jobs'].append(drag_st)
 
             _bind_sync_drag(canvas_orig, canvas_cmp)
             _bind_sync_drag(canvas_cmp, canvas_orig)
@@ -4384,24 +5315,45 @@ class CompressApp:
                 if initial and prev_geom is not None:
                     win.geometry(f"+{max(0, prev_geom[0])}+{max(0, prev_geom[1])}")
                     return
-                center_x = max(0, self.root.winfo_x() + (self.root.winfo_width() - win.winfo_width()) // 2)
-                center_y = max(0, self.root.winfo_y() + (self.root.winfo_height() - win.winfo_height()) // 2)
+                ww = max(win.winfo_width(), win.winfo_reqwidth())
+                wh = max(win.winfo_height(), win.winfo_reqheight())
+                sw_p = max(800, win.winfo_screenwidth() or 1280)
+                sh_p = max(600, win.winfo_screenheight() or 800)
+                center_x = self.root.winfo_x() + (self.root.winfo_width() - ww) // 2
+                center_y = self.root.winfo_y() + (self.root.winfo_height() - wh) // 2
+                center_x = max(0, min(center_x, max(0, sw_p - ww - 16)))
+                center_y = max(0, min(center_y, max(0, sh_p - wh - 40)))
                 win.geometry(f"+{center_x}+{center_y}")
 
             poll_ref = [None]
+            load_poll_ref = [None]
 
             def _close_preview(event=None):
                 compare_state['closed'] = True
                 poll_ref[0] = None
-                if compare_state['poll_job'] is not None:
-                    try:
-                        win.after_cancel(compare_state['poll_job'])
-                    except Exception:
-                        pass
-                    compare_state['poll_job'] = None
+                load_poll_ref[0] = None
+                for job_key in ('load_job', 'poll_job'):
+                    if compare_state[job_key] is not None:
+                        try:
+                            win.after_cancel(compare_state[job_key])
+                        except Exception:
+                            pass
+                        compare_state[job_key] = None
+                for dst in compare_state['drag_jobs']:
+                    if dst.get('job') is not None:
+                        try:
+                            win.after_cancel(dst['job'])
+                        except Exception:
+                            pass
+                        dst['job'] = None
+                compare_state['drag_jobs'].clear()
+                compare_state['unrotated_base_img'] = None
+                compare_state['base_img'] = None
                 compare_state['cmp_img'] = None
                 compare_state['photo_orig'] = None
                 compare_state['photo_cmp'] = None
+                compare_state['orig_photo_cache'].clear()
+                compare_state['cmp_photo_cache'].clear()
                 if getattr(self, '_preview_win', None) is win:
                     self._preview_win = None
                     self._preview_controller = None
@@ -4415,6 +5367,7 @@ class CompressApp:
                     try:
                         c_clean.unbind("<ButtonPress-1>")
                         c_clean.unbind("<B1-Motion>")
+                        c_clean.unbind("<ButtonRelease-1>")
                         c_clean.delete("all")
                     except Exception:
                         pass
@@ -4464,11 +5417,13 @@ class CompressApp:
                     return
 
                 compare_state['cmp_img'] = cmp_img
+                compare_state['cmp_photo_cache'].clear()
                 cmp_w, cmp_h = cmp_img.size
                 diff = orig_bytes - new_bytes
                 pct = (diff / float(orig_bytes) * 100.0) if orig_bytes > 0 else 0.0
 
-                lbl_left_title.config(text=f"原图 ({orig_w}×{orig_h} · {format_bytes(orig_bytes)})")
+                cur_ow, cur_oh = compare_state['orig_size']
+                lbl_left_title.config(text=f"原图 ({cur_ow}×{cur_oh} · {format_bytes(orig_bytes)})")
                 lbl_right_title.config(text=f"压缩后 {target_fmt} ({cmp_w}×{cmp_h} · {format_bytes(new_bytes)})")
 
                 notes = []
@@ -4478,6 +5433,8 @@ class CompressApp:
                     notes.append("CMYK ICC 无效，已回退普通 RGB 转换")
                 if 'webp_exact_fallback' in img_warnings:
                     notes.append("Pillow < 9.4.0 不支持 WebP exact，已回退标准无损")
+                if 'jpeg_exif_too_long' in img_warnings:
+                    notes.append("EXIF 超过 JPEG 64KB 段上限，已裁剪超大私有块或省略")
                 note_str = f"   [注意：{'；'.join(notes)}]" if notes else ""
                 if diff >= 0:
                     lbl_cmp_stat.config(text=f"对比结果：{format_bytes(orig_bytes)} → {format_bytes(new_bytes)}   |   节省 {format_bytes(diff)} (-{pct:.1f}%){note_str}")
@@ -4488,7 +5445,7 @@ class CompressApp:
             poll_ref[0] = _poll_compare
 
             def _run_compare():
-                if compare_state['busy'] or compare_state['closed']:
+                if compare_state['busy'] or compare_state['closed'] or compare_state['loading_base'] or compare_state['unrotated_base_img'] is None:
                     return
                 try:
                     opts = self._collect_current_opts()
@@ -4497,6 +5454,16 @@ class CompressApp:
                     return
 
                 img_info_snap = dict(img_info)
+                cur_rot = img_info_snap.get('rotate', 0) % 360
+                if cur_rot != compare_state['shown_rotate']:
+                    compare_state['shown_rotate'] = cur_rot
+                    compare_state['base_img'] = _rotate_image_preserve_info(compare_state['unrotated_base_img'], cur_rot)
+                    cur_ow, cur_oh = compare_state['base_img'].size
+                    compare_state['orig_size'] = (cur_ow, cur_oh)
+                    lbl_info.config(
+                        text=f"文件名: {img_info['filename']}   |   分辨率: {cur_ow} × {cur_oh} px   |   体积: {format_bytes(orig_bytes)}   |   格式: {img_info['format']}{badge_suffix}"
+                    )
+                    lbl_left_title.config(text=f"原图 ({cur_ow}×{cur_oh} · {format_bytes(orig_bytes)})")
                 compare_state['busy'] = True
                 btn_compare.config(state=tk.DISABLED, text="⏳ 试压计算中...")
                 lbl_cmp_stat.config(text="正在按当前参数试压计算，请稍候...")
@@ -4508,16 +5475,59 @@ class CompressApp:
                 ).start()
                 compare_state['poll_job'] = win.after(40, _poll_compare)
 
+            def _poll_load_base():
+                compare_state['load_job'] = None
+                if compare_state['closed'] or not win.winfo_exists():
+                    return
+                try:
+                    ok_l, payload_l = load_q.get_nowait()
+                except queue.Empty:
+                    nxt = load_poll_ref[0]
+                    if nxt is not None:
+                        compare_state['load_job'] = win.after(20, nxt)
+                    return
+
+                compare_state['loading_base'] = False
+                if not ok_l:
+                    lbl_cmp_stat.config(text=f"原图加载失败: {payload_l}")
+                    messagebox.showerror("预览失败", f"无法加载并预览图片: {payload_l}", parent=win)
+                    _close_preview()
+                    return
+
+                unrot = payload_l
+                cur_rot = img_info.get('rotate', 0) % 360
+                compare_state['unrotated_base_img'] = unrot
+                compare_state['shown_rotate'] = cur_rot
+                compare_state['base_img'] = _rotate_image_preserve_info(unrot, cur_rot)
+                ow_real, oh_real = compare_state['base_img'].size
+                compare_state['orig_size'] = (ow_real, oh_real)
+                lbl_info.config(
+                    text=f"文件名: {img_info['filename']}   |   分辨率: {ow_real} × {oh_real} px   |   体积: {format_bytes(orig_bytes)}   |   格式: {img_info['format']}{badge_suffix}"
+                )
+                lbl_cmp_stat.config(text="")
+                btn_compare.config(state=tk.NORMAL)
+                _render_canvases()
+                _center_win(initial=True)
+
+            load_poll_ref[0] = _poll_load_base
+
             btn_bar = ttk.Frame(main_f)
             btn_bar.pack()
-            btn_compare = ttk.Button(btn_bar, text="⚡ 按当前参数试压对比", command=_run_compare, style="Accent.TButton")
+            btn_compare = ttk.Button(btn_bar, text="⚡ 按当前参数试压对比", command=_run_compare, style="Accent.TButton", state=tk.DISABLED)
             btn_compare.pack(side=tk.LEFT, padx=(0, 10))
             ttk.Button(btn_bar, text="关 闭", command=_close_preview, width=10).pack(side=tk.LEFT)
             win.protocol("WM_DELETE_WINDOW", _close_preview)
             win.bind('<Escape>', _close_preview)
 
-            _render_canvases()
+            canvas_orig.config(width=480, height=320)
+            canvas_orig.create_text(240, 160, text="⏳ 正在解码原图...", fill=self.theme['fg_muted'], font=(self.os_font, 11))
             _center_win(initial=True)
+            threading.Thread(
+                target=_worker_load_preview_base,
+                args=(raw_data, load_q),
+                daemon=True
+            ).start()
+            compare_state['load_job'] = win.after(15, _poll_load_base)
 
         except Exception as e:
             messagebox.showerror("预览失败", f"无法加载并预览图片: {e}", parent=self.root)
@@ -4548,26 +5558,21 @@ class CompressApp:
 
         opts = self._collect_current_opts()
         prefix = opts.get('rename_prefix', 'p')
-        try:
-            cover_info = self._get_cover_hrefs_and_ids(strict=True)
-            html_contents = self._get_html_and_svg_contents(strict=True)
-            css_contents = self._get_css_contents(strict=False)
-        except Exception as scan_err:
-            messagebox.showerror("重命名预览失败", f"扫描电子书内容失败:\n{scan_err}", parent=self.root)
-            return
 
         win = tk.Toplevel(self.root)
         win.title(f"批量重命名预览（前缀: {prefix}）")
         win.configure(background=self.theme['bg'])
-        win.geometry("760x480")
-        win.minsize(600, 340)
+        win_w = self._sc(760)
+        win_h = self._sc(480)
+        win.geometry(f"{win_w}x{win_h}")
+        win.minsize(self._sc(600), self._sc(340))
         win.transient(self.root)
         self._rename_preview_win = win
 
         main_f = ttk.Frame(win, padding=12)
         main_f.pack(fill=tk.BOTH, expand=True)
 
-        lbl_summary = ttk.Label(main_f, text="正在后台分析全书调用顺序，请稍候...", font=(self.os_font, 10, "bold"))
+        lbl_summary = ttk.Label(main_f, text="正在读取电子书内容并分析全书调用顺序，请稍候...", font=(self.os_font, 10, "bold"))
         lbl_summary.pack(anchor=tk.W, pady=(0, 8))
 
         tbl_frame = ttk.Frame(main_f)
@@ -4589,19 +5594,20 @@ class CompressApp:
         tv.grid(row=0, column=0, sticky='nsew')
         sb.grid(row=0, column=1, sticky='ns')
 
-        state = {'closed': False, 'poll': None}
+        state = {'closed': False, 'scan_job': None, 'poll': None, 'insert_job': None, 'cover_info': None}
         plan_q = queue.Queue()
         plan_poll_ref = [None]
 
         def _close_plan(_ev=None):
             state['closed'] = True
             plan_poll_ref[0] = None
-            if state['poll'] is not None:
-                try:
-                    win.after_cancel(state['poll'])
-                except Exception:
-                    pass
-                state['poll'] = None
+            for job_k in ('scan_job', 'poll', 'insert_job'):
+                if state[job_k] is not None:
+                    try:
+                        win.after_cancel(state[job_k])
+                    except Exception:
+                        pass
+                    state[job_k] = None
             if self._rename_preview_win is win:
                 self._rename_preview_win = None
                 self._rename_preview_closer = None
@@ -4617,7 +5623,6 @@ class CompressApp:
         win.protocol("WM_DELETE_WINDOW", _close_plan)
         win.bind('<Escape>', _close_plan)
 
-        all_snap = [dict(im) for im in self.images]
         sel_snap = [dict(im) for im in selected_imgs]
 
         def _poll():
@@ -4634,26 +5639,35 @@ class CompressApp:
             if not ok:
                 lbl_summary.config(text=f"重命名预览计算失败: {payload}")
                 return
-            stems, css_ref_hrefs = payload
-            cover_hrefs, cover_ids, _, _ = cover_info
+            stems, css_ref_hrefs, resolved_by_id = payload
+            cover_hrefs, cover_ids, _, _ = state['cover_info']
             do_conv = bool(opts.get('do_conv'))
-            conv_target = (opts.get('conv_target') or '').upper()
             conv_keep_smaller = bool(opts.get('conv_keep_smaller'))
-            cnt_ren = cnt_cov = cnt_skip = 0
+            cnt_ren = cnt_cov = cnt_unchanged = cnt_skip = 0
+            rows_to_insert = []
             for idx, im in enumerate(sel_snap):
                 img_id = im['id']
                 href_norm = normalize_bookpath(im['href'])
-                old_ext = im['filename'].rsplit('.', 1)[-1] if '.' in im['filename'] else ''
                 is_anim = bool(im.get('is_animated'))
-                new_ext = ('jpg' if conv_target == 'JPEG' else conv_target.lower()) if (do_conv and conv_target and not is_anim) else old_ext
                 if img_id in cover_ids or href_norm in cover_hrefs:
                     cnt_cov += 1
                     new_disp = "（保持原名）"
                     note = "封面受保护，跳过重命名"
                 elif img_id in stems:
-                    cnt_ren += 1
-                    new_disp = f"{stems[img_id]}.{new_ext}" if new_ext else stems[img_id]
-                    note = "动图保持原格式，按顺序重命名" if (do_conv and is_anim) else "将按正文阅读顺序重命名"
+                    res_it = resolved_by_id.get(img_id)
+                    if res_it is None:
+                        cnt_unchanged += 1
+                        new_disp = im['filename']
+                        note = "当前文件名已符合顺序，无需变更"
+                    else:
+                        cnt_ren += 1
+                        new_disp = res_it['new_basename']
+                        if res_it.get('had_conflict'):
+                            note = "目标名冲突，已自动追加序号"
+                        elif do_conv and is_anim:
+                            note = "动图保持原格式，按顺序重命名"
+                        else:
+                            note = "将按正文阅读顺序重命名"
                 else:
                     cnt_skip += 1
                     new_disp = "（保持原名）"
@@ -4662,23 +5676,76 @@ class CompressApp:
                     else:
                         note = "未在 HTML/SVG 正文中引用"
                 tag = 'even' if idx % 2 == 0 else 'odd'
-                tv.insert('', tk.END, values=(im['href'], new_disp, note), tags=(tag,))
+                rows_to_insert.append(((im['href'], new_disp, note), tag))
             conv_note = "（已开启转化防膨胀：未变小项将保留原扩展名）" if (do_conv and conv_keep_smaller) else ""
+            unchanged_seg = f"  |  无需变更 {cnt_unchanged} 张" if cnt_unchanged else ""
             lbl_summary.config(
-                text=f"选中 {len(sel_snap)} 张：预计重命名 {cnt_ren} 张  |  封面跳过 {cnt_cov} 张  |  未引用保留 {cnt_skip} 张{conv_note}"
+                text=f"选中 {len(sel_snap)} 张：预计重命名 {cnt_ren} 张{unchanged_seg}  |  封面跳过 {cnt_cov} 张  |  未引用保留 {cnt_skip} 张{conv_note}"
             )
 
+            # 分片插入预览行，防止上千张图时阻塞弹窗渲染
+            insert_cursor = [0]
+            total_rows = len(rows_to_insert)
+
+            def _insert_chunk():
+                state['insert_job'] = None
+                if state['closed'] or not win.winfo_exists():
+                    return
+                start_i = insert_cursor[0]
+                end_i = min(total_rows, start_i + 120)
+                for r_vals, r_tag in rows_to_insert[start_i:end_i]:
+                    tv.insert('', tk.END, values=r_vals, tags=(r_tag,))
+                insert_cursor[0] = end_i
+                if end_i < total_rows and not state['closed']:
+                    state['insert_job'] = win.after(1, _insert_chunk)
+
+            _insert_chunk()
+
         plan_poll_ref[0] = _poll
-        threading.Thread(
-            target=_worker_rename_preview,
-            args=(all_snap, sel_snap, cover_info, html_contents, css_contents, prefix, plan_q),
-            daemon=True
-        ).start()
-        state['poll'] = win.after(40, _poll)
+
+        def _begin_scan():
+            state['scan_job'] = None
+            if state['closed'] or not win.winfo_exists():
+                return
+            try:
+                cover_info = self._get_cover_hrefs_and_ids(strict=True)
+                html_contents = self._get_html_and_svg_contents(strict=True)
+                css_contents = self._get_css_contents(strict=False)
+                self._collect_manifest_ids_and_bookpaths()
+                preview_existing_ids = set(self._existing_ids)
+                preview_existing_bps = set(self._existing_bookpaths)
+                preview_deleted_bps = set(self._session_deleted_bookpaths)
+                preview_has_addbp = hasattr(self.bk, 'addbookpath')
+                if hasattr(self.bk, 'id_to_mime'):
+                    for im in sel_snap:
+                        try:
+                            im['mime'] = self.bk.id_to_mime(im['id'])
+                        except Exception:
+                            pass
+                state['cover_info'] = cover_info
+            except Exception as scan_err:
+                lbl_summary.config(text=f"扫描电子书内容失败: {scan_err}")
+                messagebox.showerror("重命名预览失败", f"扫描电子书内容失败:\n{scan_err}", parent=win)
+                _close_plan()
+                return
+
+            lbl_summary.config(text="正在后台分析全书调用顺序，请稍候...")
+            threading.Thread(
+                target=_worker_rename_preview,
+                args=(
+                    sel_snap, cover_info, html_contents, css_contents, prefix, opts,
+                    preview_existing_ids, preview_existing_bps, preview_deleted_bps,
+                    preview_has_addbp, plan_q,
+                ),
+                daemon=True
+            ).start()
+            state['poll'] = win.after(30, _poll)
+
         win.update_idletasks()
-        cx = max(0, self.root.winfo_x() + (self.root.winfo_width() - 760) // 2)
-        cy = max(0, self.root.winfo_y() + (self.root.winfo_height() - 480) // 2)
+        cx = max(0, self.root.winfo_x() + (self.root.winfo_width() - win_w) // 2)
+        cy = max(0, self.root.winfo_y() + (self.root.winfo_height() - win_h) // 2)
         win.geometry(f"+{cx}+{cy}")
+        state['scan_job'] = win.after(10, _begin_scan)
 
     def _get_cover_hrefs_and_ids(self, strict=False):
         """识别 EPUB 2 (meta cover) 与 EPUB 3 (properties='cover-image') 封面资源"""
@@ -4735,6 +5802,36 @@ class CompressApp:
         except Exception as man_err:
             if strict:
                 raise RuntimeError(f"遍历 Manifest 以识别封面失败: {man_err}") from man_err
+
+        # 补充扫描 EPUB 2 OPF <guide> 中的 type="cover" 封面页（兼容 Sigil 4 元组 (type, title, href, id) 及 3 元组）
+        if hasattr(self.bk, 'guide_iter'):
+            try:
+                for entry in self.bk.guide_iter():
+                    if not entry or len(entry) < 3:
+                        continue
+                    gtype = entry[0]
+                    ghref = entry[2]
+                    gid = entry[3] if len(entry) >= 4 else None
+                    if (gtype or '').strip().lower() == 'cover' and ghref:
+                        clean_ghref, _ = split_url_suffix(ghref)
+                        norm_ghref = normalize_manifest_href(clean_ghref)
+                        if norm_ghref:
+                            if not gid and hasattr(self.bk, 'href_to_id'):
+                                try:
+                                    gid = self.bk.href_to_id(clean_ghref) or self.bk.href_to_id(norm_ghref)
+                                except Exception:
+                                    gid = None
+                            if posixpath.splitext(norm_ghref.lower())[1] in IMAGE_EXTENSIONS:
+                                cover_hrefs.add(norm_ghref)
+                                if gid:
+                                    cover_ids.add(gid)
+                            else:
+                                cover_html_hrefs.add(norm_ghref)
+                                if gid:
+                                    cover_html_ids.add(gid)
+            except Exception as guide_err:
+                if strict:
+                    raise RuntimeError(f"遍历 OPF Guide 以识别封面页失败: {guide_err}") from guide_err
 
         return cover_hrefs, cover_ids, cover_html_hrefs, cover_html_ids
 
@@ -4922,14 +6019,20 @@ class CompressApp:
 
     def _fill_executor(self, opts, run_id, result_q):
         if self.bk is None or self._is_cancelled or self.executor is None or run_id != self._run_id:
-            return
+            return False
         if getattr(self, '_run_cancel_event', None) is not None and self._run_cancel_event.is_set():
-            return
+            return False
         if getattr(self, '_prep_status', 'done') != 'done':
-            return
+            return False
 
         target_active = self.threads + 2
+        fill_deadline = time.monotonic() + FILL_EXECUTOR_TIME_BUDGET_S
+        dispatched = 0
+        hit_budget = False
         while len(self.active_futures) < target_active and self.process_queue and not self._is_cancelled:
+            if dispatched > 0 and time.monotonic() >= fill_deadline:
+                hit_budget = True
+                break
             next_img = self.process_queue[0]
             est_mem = self._estimate_image_mem_bytes(next_img)
             # 按内存预算控制并发峰值：允许至少 1 个超大任务独占执行，避免死锁
@@ -4937,12 +6040,15 @@ class CompressApp:
                 break
 
             img_info = self.process_queue.popleft()
+            dispatched += 1
             try:
                 raw_data = self.bk.readfile(img_info['id'])
                 if raw_data is None:
                     raise ValueError("读取得到空字节数据")
+                temp_dir_path = getattr(self, '_run_temp_dir_path', None)
                 future = self.executor.submit(
-                    _worker_process_single_image, dict(img_info), opts, raw_data, result_q, self._run_cancel_event
+                    _worker_process_single_image,
+                    dict(img_info), opts, raw_data, result_q, self._run_cancel_event, temp_dir_path
                 )
                 self.active_futures[future] = (img_info['id'], est_mem)
                 self.inflight_mem_bytes += est_mem
@@ -4950,6 +6056,7 @@ class CompressApp:
                 err_msg = f"读取图片 {img_info['filename']} 失败: {e}"
                 print(err_msg)
                 result_q.put((False, img_info['id'], err_msg, None, 0, 'error'))
+        return hit_budget
 
     def _ensure_temp_dir(self):
         if self.temp_dir is None:
@@ -4964,26 +6071,7 @@ class CompressApp:
         tdir = self._ensure_temp_dir()
         if tdir is None:
             return None
-        candidate_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode='wb',
-                dir=tdir.name,
-                prefix=prefix,
-                suffix='.bin',
-                delete=False
-            ) as tf:
-                candidate_path = tf.name
-                tf.write(data)
-            return candidate_path
-        except Exception as e:
-            print(f"写入临时文件失败，将回退至内存暂存: {e}")
-            if candidate_path and os.path.exists(candidate_path):
-                try:
-                    os.unlink(candidate_path)
-                except Exception:
-                    pass
-            return None
+        return _write_temp_bytes_in_dir(tdir.name, data, prefix=prefix)
 
     def _cleanup_temp_dir(self):
         if self.temp_dir is not None:
@@ -5000,24 +6088,18 @@ class CompressApp:
                 return f.read()
         return item.get('data')
 
-    def _set_stop_button_visible(self, visible):
-        if not hasattr(self, 'btn_stop_batch'):
-            return
-        try:
-            if visible:
-                self.btn_stop_batch.config(state=tk.NORMAL, text="⏹ 停止当前批次（保留此前已提交修改）")
-                if not self.btn_stop_batch.winfo_ismapped():
-                    self.btn_stop_batch.pack(fill=tk.X, expand=True, ipady=4, pady=(6, 0), before=self.btn_cancel_all)
-            else:
-                if self.btn_stop_batch.winfo_ismapped():
-                    self.btn_stop_batch.pack_forget()
-        except Exception:
-            pass
+    def _on_run_button_click(self):
+        """主操作按钮统一分发：空闲时启动处理，批处理进行中点击则安全中断当前任务"""
+        if self._is_processing:
+            self.stop_current_batch()
+        else:
+            self.run_process()
 
     def stop_current_batch(self):
         """仅中止当前尚未提交的批处理任务，不丢弃本会话此前已成功提交的批次，并恢复界面就绪"""
-        if not self._is_processing or self._is_cancelled:
+        if not self._is_processing or self._is_cancelled or getattr(self, '_is_stopping', False):
             return
+        self._is_stopping = True
         self._batch_stopped = True
         if getattr(self, '_run_cancel_event', None) is not None:
             self._run_cancel_event.set()
@@ -5041,20 +6123,21 @@ class CompressApp:
         self.staged_bookpath_map = {}
         self._cached_html_contents = None
         self._cached_css_contents = None
-        self._cleanup_temp_dir()
 
-        old_executor = self.executor
-        self.executor = None
-        if old_executor is not None:
+        if hasattr(self, 'btn_run'):
             try:
-                old_executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                old_executor.shutdown(wait=False)
+                self.btn_run.config(style="Processing.TButton", state=tk.DISABLED, text="⏳ 正在安全中断...")
             except Exception:
                 pass
 
+        # 异步等待旧工作池线程彻底退出后再清理临时目录并恢复界面，避免新旧线程池叠加占用内存或临时目录竞态
+        self._shutdown_executor_async(on_done=self._finish_stopped_batch)
+
+    def _finish_stopped_batch(self):
+        self._cleanup_temp_dir()
+        self._run_temp_dir_path = None
+        self._is_stopping = False
         self._is_processing = False
-        self._set_stop_button_visible(False)
         if hasattr(self, 'btn_run'):
             self.btn_run.config(style="Accent.TButton", text="🚀 执 行 处 理")
         self._set_ui_enabled(True)
@@ -5062,7 +6145,7 @@ class CompressApp:
         if hasattr(self, 'lbl_status'):
             self._update_status_bar()
             cur = self.lbl_status.cget("text")
-            self.lbl_status.config(text=f"{cur}   |   已停止当前批次（本批未写入）")
+            self.lbl_status.config(text=f"{cur}   |   已中断当前任务（本批未写入，此前已提交修改保留）")
 
     def run_process(self):
         if self._ui_disabled or self.bk is None:
@@ -5087,14 +6170,18 @@ class CompressApp:
             return
 
         self._is_processing = True
+        self._is_stopping = False
         self._set_ui_enabled(False)
-        self._set_stop_button_visible(True)
         self._cleanup_temp_dir()
+        tdir = self._ensure_temp_dir()
+        self._run_temp_dir_path = tdir.name if tdir is not None else None
         self._cached_html_contents = None
         self._cached_css_contents = None
 
         try:
-            self.btn_run.config(style="Processing.TButton", state=tk.DISABLED, text="⚙ 准备处理...")
+            self.btn_run.config(style="Processing.TButton", state=tk.DISABLED, text="⚙ 正在准备处理...")
+            if self.root is not None:
+                self.root.update_idletasks()
 
             self.success_count = 0
             self.skipped_count = 0
@@ -5117,6 +6204,7 @@ class CompressApp:
             self.lossy_meta_fallback_files = []
             self.cmyk_icc_fallback_files = []
             self.webp_exact_fallback_files = []
+            self.jpeg_exif_too_long_files = []
 
             # Fail-closed 收集全书已有 Manifest ID 与 Bookpath（任一失败直接中止，禁止继续生成新条目）
             self._collect_manifest_ids_and_bookpaths()
@@ -5141,10 +6229,9 @@ class CompressApp:
                 self._cached_html_contents = self._get_html_and_svg_contents(strict=True)
                 self._cached_css_contents = self._get_css_contents(strict=True)
                 self._prep_status = 'pending'
-                all_imgs_snap = [dict(im) for im in self.images]
                 selected_snap = [dict(im) for im in selected_imgs]
                 self.executor.submit(
-                    _worker_async_prepare, all_imgs_snap, selected_snap, cover_info,
+                    _worker_async_prepare, None, selected_snap, cover_info,
                     self._cached_html_contents, prep_q, cancel_event, opts.get('rename_prefix', 'p')
                 )
             else:
@@ -5156,6 +6243,13 @@ class CompressApp:
                 self._fill_executor(opts, current_run_id, result_q)
 
             if not self._is_cancelled:
+                init_btn_text = (
+                    "⏹ 计算重命名中…（点击中断当前任务）"
+                    if self._prep_status == 'pending'
+                    else "⏹ 处理进度 0%（点击中断当前任务）"
+                )
+                self.btn_run.config(style="Processing.TButton", text=init_btn_text)
+                self.btn_run.state(['!disabled'])
                 self._check_queue_job = self.root.after(
                     50, lambda: self.check_queue(len(selected_imgs), opts, current_run_id, result_q, prep_q)
                 )
@@ -5194,6 +6288,7 @@ class CompressApp:
         threading.Thread(target=_cleanup_worker, daemon=True).start()
 
         def _poll_cleanup():
+            self._check_queue_job = None
             try:
                 cleanup_q.get_nowait()
             except queue.Empty:
@@ -5213,11 +6308,12 @@ class CompressApp:
             self.active_futures.clear()
         self.inflight_mem_bytes = 0
         self._is_processing = False
-        self._set_stop_button_visible(False)
         if hasattr(self, 'btn_run'):
-            self.btn_run.config(style="Error.TButton", text="❌ 准备失败")
+            self.btn_run.config(style="Error.TButton", state=tk.DISABLED, text="❌ 准备失败")
         self._show_error_summary()
         self._cleanup_temp_dir()
+        if self._is_cancelled or self.root is None or not self.root.winfo_exists():
+            return
         if hasattr(self, 'btn_run') and not self.fatal_error:
             self.btn_run.config(style="Accent.TButton", text="🚀 执 行 处 理")
         self._set_ui_enabled(True)
@@ -5253,7 +6349,11 @@ class CompressApp:
                         self.error_details.append(prep_payload)
             except queue.Empty:
                 if not self._is_cancelled and run_id == self._run_id:
-                    self.btn_run.config(text="⚙ 正在计算重命名...")
+                    prep_txt = "⏹ 计算重命名中…（点击中断当前任务）"
+                    if 'disabled' in self.btn_run.state():
+                        self.btn_run.state(['!disabled'])
+                    if self.btn_run.cget('text') != prep_txt:
+                        self.btn_run.config(text=prep_txt)
                     self._check_queue_job = self.root.after(
                         50, lambda: self.check_queue(total, opts, run_id, result_q, prep_q)
                     )
@@ -5264,7 +6364,7 @@ class CompressApp:
             if getattr(self, '_run_cancel_event', None) is not None:
                 self._run_cancel_event.set()
             self._run_id += 1
-            self.btn_run.config(style="Error.TButton", text="⏳ 正在清理任务...")
+            self.btn_run.config(style="Error.TButton", state=tk.DISABLED, text="⏳ 正在清理任务...")
             self._shutdown_executor_async(on_done=self._finish_failed_run)
             return
 
@@ -5272,14 +6372,26 @@ class CompressApp:
         has_id_props = hasattr(self.bk, 'id_to_properties')
         rename_stems = self._rename_stems
 
+        consumed_in_tick = 0
+        hit_tick_limit = False
+        tick_deadline = time.monotonic() + CHECK_QUEUE_TIME_BUDGET_S
         try:
             while not self._is_cancelled and run_id == self._run_id:
+                if consumed_in_tick >= MAX_RESULTS_PER_TICK or (consumed_in_tick > 0 and time.monotonic() >= tick_deadline):
+                    hit_tick_limit = True
+                    break
                 item_res = result_q.get_nowait()
-                if len(item_res) >= 7:
+                consumed_in_tick += 1
+                worker_temp_path = None
+                if len(item_res) >= 9:
+                    success, img_id, result, target_fmt, orig_len, status, img_warnings, worker_temp_path, new_len = item_res[:9]
+                elif len(item_res) >= 7:
                     success, img_id, result, target_fmt, orig_len, status, img_warnings = item_res[:7]
+                    new_len = len(result) if result is not None else orig_len
                 else:
                     success, img_id, result, target_fmt, orig_len, status = item_res
                     img_warnings = []
+                    new_len = len(result) if result is not None else orig_len
                 self.processed_count += 1
 
                 if not success:
@@ -5289,7 +6401,7 @@ class CompressApp:
                     self.error_details.append(err_msg)
                     continue
 
-                new_len = len(result) if result is not None else orig_len
+                has_encoded_payload = (result is not None or worker_temp_path is not None)
 
                 try:
                     old_href = normalize_manifest_href(self.bk.id_to_href(img_id))
@@ -5320,12 +6432,12 @@ class CompressApp:
                     target_mime_norm = normalize_image_mime(_FORMAT_TO_MIME.get(target_fmt_norm, ''))
 
                     mime_changed = bool(
-                        result is not None
+                        has_encoded_payload
                         and target_mime_norm
                         and old_mime_norm
                         and target_mime_norm != old_mime_norm
                     )
-                    fmt_changed = bool(opts.get('do_conv')) and (result is not None) and (
+                    fmt_changed = bool(opts.get('do_conv')) and has_encoded_payload and (
                         mime_changed or (bool(old_ext) and target_fmt_norm != old_ext) or (not old_ext)
                     )
                     ext_mismatch_fix = bool(
@@ -5353,9 +6465,11 @@ class CompressApp:
                             self.cmyk_icc_fallback_files.append(old_basename)
                         if 'webp_exact_fallback' in img_warnings:
                             self.webp_exact_fallback_files.append(old_basename)
+                        if 'jpeg_exif_too_long' in img_warnings:
+                            self.jpeg_exif_too_long_files.append(old_basename)
                         # 需要变更文件名/扩展名或 Manifest MIME：先暂存，全部完成后统一预释放旧路径再消解冲突
-                        temp_path = None
-                        if result is not None:
+                        temp_path = worker_temp_path
+                        if temp_path is None and result is not None:
                             temp_path = self._write_temp_bytes(result, prefix="tmp_")
                             if temp_path is not None:
                                 result = None
@@ -5385,7 +6499,7 @@ class CompressApp:
                             'temp_path': temp_path,
                             'data': result,
                         })
-                    elif result is not None:
+                    elif has_encoded_payload:
                         # 原地覆盖同样暂存至临时文件，待全批次无错后统一提交，避免部分失败产生半提交
                         if status == 'encoded_lossy_meta_fallback':
                             self.lossy_meta_fallback_files.append(old_basename)
@@ -5393,9 +6507,13 @@ class CompressApp:
                             self.cmyk_icc_fallback_files.append(old_basename)
                         if 'webp_exact_fallback' in img_warnings:
                             self.webp_exact_fallback_files.append(old_basename)
-                        temp_path = self._write_temp_bytes(result, prefix="inp_")
-                        if temp_path is not None:
-                            result = None
+                        if 'jpeg_exif_too_long' in img_warnings:
+                            self.jpeg_exif_too_long_files.append(old_basename)
+                        temp_path = worker_temp_path
+                        if temp_path is None and result is not None:
+                            temp_path = self._write_temp_bytes(result, prefix="inp_")
+                            if temp_path is not None:
+                                result = None
                         self.staged_inplace.append({
                             'id': img_id,
                             'temp_path': temp_path,
@@ -5436,11 +6554,18 @@ class CompressApp:
                 pass
 
         progress_percent = int((self.processed_count / total) * 100) if total > 0 else 0
-        self.btn_run.config(text=f"⚙ 处理进度 {progress_percent}%")
+        prog_txt = f"⏹ 处理进度 {progress_percent}%（点击中断当前任务）"
+        if 'disabled' in self.btn_run.state():
+            self.btn_run.state(['!disabled'])
+        if self.btn_run.cget('text') != prog_txt:
+            self.btn_run.config(text=prog_txt)
 
-        self._fill_executor(opts, run_id, result_q)
+        fill_hit_budget = self._fill_executor(opts, run_id, result_q)
 
         if self.processed_count >= total:
+            self.btn_run.config(state=tk.DISABLED, text="⏳ 正在提交变更...")
+            if self.root is not None:
+                self.root.update_idletasks()
             if self.executor:
                 try:
                     self.executor.shutdown(wait=False, cancel_futures=True)
@@ -5456,11 +6581,18 @@ class CompressApp:
                     self._commit_all_staged_changes()
                     committed_renamed_id_map = dict(self.staged_id_map)
                 except Exception as commit_exc:
-                    self.fatal_error = True
-                    err_msg = (
-                        f"提交变更时发生错误: {commit_exc}\n"
-                        f"关闭本插件窗口后，Sigil 将自动丢弃本次所有变更以保护原电子书。"
-                    )
+                    wrote_bk = getattr(self, '_commit_wrote_bk', False)
+                    if wrote_bk:
+                        self.fatal_error = True
+                        err_msg = (
+                            f"提交变更时发生错误: {commit_exc}\n"
+                            f"关闭本插件窗口后，Sigil 将自动丢弃本次所有变更以保护原电子书。"
+                        )
+                    else:
+                        err_msg = (
+                            f"提交前安全预检未通过（本批次未写入任何文件，原电子书与此前已提交修改未受影响）:\n"
+                            f"{commit_exc}"
+                        )
                     print(err_msg)
                     self.error_count += 1
                     self.error_details.append(err_msg)
@@ -5468,10 +6600,10 @@ class CompressApp:
                 self.error_details.append("由于部分图片处理失败，已自动跳过本批次全部写入与文件名变更，原电子书未被修改。")
 
             self._cleanup_temp_dir()
+            self._run_temp_dir_path = None
             self._cached_html_contents = None
             self._cached_css_contents = None
             self._is_processing = False
-            self._set_stop_button_visible(False)
 
             if not self._is_cancelled:
                 self.btn_run.config(style="Accent.TButton", text="🚀 执 行 处 理")
@@ -5509,6 +6641,11 @@ class CompressApp:
                             f"\n• WebP exact 回退提示：当前 Pillow 版本低于 9.4.0，不支持无损 WebP exact 参数，"
                             f"有 {len(self.webp_exact_fallback_files)} 张图片已回退为标准无损 WebP 编码（{_fmt_sample_names(self.webp_exact_fallback_files)}）"
                         )
+                    if getattr(self, 'jpeg_exif_too_long_files', None):
+                        extra_notices.append(
+                            f"\n• JPEG EXIF 裁剪提示：有 {len(self.jpeg_exif_too_long_files)} 张图片的 EXIF 超过 JPEG APP1 64KB 上限，"
+                            f"已自动剔除超大私有块或省略 EXIF 以保证正常保存（{_fmt_sample_names(self.jpeg_exif_too_long_files)}）"
+                        )
                     extra_notice_str = "".join(extra_notices)
                     summary_msg = (
                         f"图片处理完成并已刷入 Sigil 缓冲区！\n\n"
@@ -5518,6 +6655,8 @@ class CompressApp:
                     )
                     messagebox.showinfo("处理完成", summary_msg, parent=self.root)
 
+                if self._is_cancelled or self.root is None or not self.root.winfo_exists():
+                    return
                 if self.fatal_error:
                     self.btn_run.config(style="Error.TButton", state=tk.DISABLED, text="❌ 提交异常，请关闭窗口")
                 else:
@@ -5529,137 +6668,63 @@ class CompressApp:
                         self._set_ui_enabled(True)
                     self.update_states()
         elif not self._is_cancelled and run_id == self._run_id:
+            next_delay = 15 if (hit_tick_limit or fill_hit_budget) else 50
             self._check_queue_job = self.root.after(
-                50, lambda: self.check_queue(total, opts, run_id, result_q, prep_q)
+                next_delay, lambda: self.check_queue(total, opts, run_id, result_q, prep_q)
             )
 
     @staticmethod
     def _resolve_item_mime(item, basename=None):
-        """
-        按严格优先级确定 Manifest MIME：
-        1. 本次编码转换了格式，或重编码输出格式与原 Manifest MIME 不一致（误命名图片纠偏）：以实际输出格式 (_FORMAT_TO_MIME) 为准；
-        2. 未转换格式且未发生 MIME 变更：优先保留原 Manifest 的 old_mime；
-        3. 原 MIME 不存在：查 _MIME_MAP 再尝试 mimetypes.guess_type()；
-        4. 仍无法判断：返回 None，绝不伪装成 image/jpeg。
-        """
-        actual_fmt = (item.get('actual_fmt') or '').upper()
-        actual_mime = _FORMAT_TO_MIME.get(actual_fmt) if actual_fmt else None
-        old_mime = item.get('old_mime')
-        has_mime_mismatch = bool(
-            item.get('mime_changed')
-            or (actual_mime and old_mime and normalize_image_mime(actual_mime) != normalize_image_mime(old_mime))
-        )
-        if item.get('fmt_changed') or has_mime_mismatch:
-            if actual_mime:
-                return actual_mime
-            return get_image_mime(basename or item.get('new_basename') or item.get('candidate_basename'))
-        if old_mime:
-            return old_mime
-        return get_image_mime(basename or item.get('new_basename') or item.get('candidate_basename'))
+        return _resolve_item_mime_pure(item, basename=basename)
 
     def _resolve_staged_renames(self):
         """安全消解改名冲突：禁止复用旧 ID 与历史已删路径，校验 MIME 兼容性及旧版 addfile 重名风险"""
         if not getattr(self, '_manifest_inventory_complete', False):
             raise RuntimeError("Manifest ID 与 Bookpath 收集未完成或已失败，禁止生成新条目。")
-        self.staged_add_delete = []
-        self.staged_id_map = {}
-        self.staged_href_map = {}
-        self.staged_bookpath_map = {}
-
-        has_addbookpath = hasattr(self.bk, 'addbookpath')
-        vacating_bp_to_mime = {}
-        for item in self.staged_renames:
-            old_bp_low = item['old_bookpath'].lower()
-            vacating_bp_to_mime[old_bp_low] = normalize_image_mime(
-                item.get('old_mime') or get_image_mime(item['old_bookpath'])
-            )
-            # 永不释放旧 ID（避免同 ID 先删后增）；仅对非本会话历史删除的旧路径预释放占位
-            if old_bp_low not in self._session_deleted_bookpaths:
-                self._existing_bookpaths.discard(old_bp_low)
-
-        # 旧版 Sigil 回退 addfile 时会统一写入默认目录，需按 basename 全局去重防跨子目录互相覆盖
-        existing_basenames = set()
-        if not has_addbookpath:
-            for bp_low in self._existing_bookpaths:
-                existing_basenames.add(posixpath.basename(bp_low))
-
-        for item in self.staged_renames:
-            name_part = item['name_part']
-            new_ext = item['new_ext']
-            old_bookpath_dir = item['old_bookpath_dir']
-            old_href_dir = item['old_href_dir']
-
-            clean_stem = re.sub(r'[^\w\-]', '_', name_part)
-            base_new_id = f"img_{clean_stem}_{new_ext}" if new_ext else f"img_{clean_stem}"
-            new_id = base_new_id
-            id_counter = 1
-            while new_id in self._existing_ids:
-                new_id = f"{base_new_id}_{id_counter}"
-                id_counter += 1
-            self._existing_ids.add(new_id)
-
-            new_basename = item['candidate_basename']
-            new_bookpath = item['candidate_bookpath']
-            new_href = item['candidate_href']
-            target_mime = normalize_image_mime(self._resolve_item_mime(item, new_basename))
-            href_counter = 1
-
-            def _is_path_blocked(bp_low, base_low, expected_mime=target_mime):
-                if bp_low in self._existing_bookpaths or bp_low in self._session_deleted_bookpaths:
-                    return True
-                # 若命中待释放旧路径但 MIME 不兼容，禁止复用（否则会退化为同路径先删后增导致丢图）
-                if bp_low in vacating_bp_to_mime and vacating_bp_to_mime[bp_low] != expected_mime:
-                    return True
-                if not has_addbookpath and base_low in existing_basenames:
-                    return True
-                return False
-
-            while _is_path_blocked(new_bookpath.lower(), new_basename.lower()):
-                new_basename = f"{name_part}_{href_counter}.{new_ext}" if new_ext else f"{name_part}_{href_counter}"
-                new_bookpath = normalize_bookpath(posixpath.join(old_bookpath_dir, new_basename)) if old_bookpath_dir else new_basename
-                new_href = normalize_bookpath(posixpath.join(old_href_dir, new_basename)) if old_href_dir else new_basename
-                href_counter += 1
-
-            self._existing_bookpaths.add(new_bookpath.lower())
-            if not has_addbookpath:
-                existing_basenames.add(new_basename.lower())
-
-            self.staged_id_map[item['id']] = new_id
-            self.staged_href_map[item['old_href']] = new_href
-            self.staged_bookpath_map[item['old_bookpath']] = new_bookpath
-            self.staged_add_delete.append({
-                'id': item['id'],
-                'old_href': item['old_href'],
-                'old_bookpath': item['old_bookpath'],
-                'old_mime': item.get('old_mime'),
-                'fmt_changed': item.get('fmt_changed', False),
-                'mime_changed': item.get('mime_changed', False),
-                'actual_fmt': item.get('actual_fmt'),
-                'new_id': new_id,
-                'new_basename': new_basename,
-                'new_bookpath': new_bookpath,
-                'properties': item['properties'],
-                'fallback': item['fallback'],
-                'overlay': item['overlay'],
-                'temp_path': item['temp_path'],
-                'data': item['data'],
-            })
+        (
+            self.staged_add_delete,
+            self.staged_id_map,
+            self.staged_href_map,
+            self.staged_bookpath_map,
+            self._existing_ids,
+            self._existing_bookpaths,
+        ) = _resolve_rename_plan_pure(
+            self.staged_renames,
+            self._existing_ids,
+            self._existing_bookpaths,
+            self._session_deleted_bookpaths,
+            has_addbookpath=hasattr(self.bk, 'addbookpath'),
+        )
 
     def _commit_all_staged_changes(self):
-        """原子化统一提交本批次原地覆盖与改名/格式转换变更"""
+        """两阶段原子提交：先完成全部只读预检（含原地覆盖、改名冲突与 EPUB 3 属性能力校验），全部通过后再写入 self.bk"""
+        self._commit_wrote_bk = False
         if self._is_cancelled or (getattr(self, '_run_cancel_event', None) is not None and self._run_cancel_event.is_set()):
             return
         if getattr(self, '_current_opts', {}).get('batch_rename') and not getattr(self, '_rename_scan_complete', False):
             raise RuntimeError("全书引用收集不完整，禁止进入重命名提交阶段。")
         if self.staged_renames and not getattr(self, '_manifest_inventory_complete', False):
             raise RuntimeError("Manifest ID 与 Bookpath 收集不完整，禁止进入重命名提交阶段。")
-        # 任何路径触发的资源改名（含格式转换改名）在写入 self.bk 前均必须完成 HTML/SVG 与外部 CSS 的 Fail-Closed 预检与缓存
+
+        # 阶段一：全量只读预检（绝不修改 self.bk）
+        for item in self.staged_inplace:
+            tp = item.get('temp_path')
+            has_valid_temp = bool(tp and os.path.exists(tp) and os.path.getsize(tp) > 0)
+            has_valid_mem = bool(item.get('data'))
+            if not has_valid_temp and not has_valid_mem:
+                raise RuntimeError(f"未找到待覆盖图片 '{item['id']}' 的有效非空字节数据")
+
+        rename_plan = None
         if self.staged_renames:
             if self._cached_html_contents is None:
                 self._cached_html_contents = self._get_html_and_svg_contents(strict=True)
             if self._cached_css_contents is None:
                 self._cached_css_contents = self._get_css_contents(strict=True)
+            self._resolve_staged_renames()
+            rename_plan = self._prepare_renames_and_refs()
 
+        # 阶段二：全部预检通过后执行实际容器写入
+        self._commit_wrote_bk = True
         for item in self.staged_inplace:
             data = self._read_staged_bytes(item)
             if not data:
@@ -5669,9 +6734,8 @@ class CompressApp:
             self.has_modified = True
             self.success_count += 1
 
-        if self.staged_renames:
-            self._resolve_staged_renames()
-            self._commit_renames_and_refs()
+        if rename_plan is not None:
+            self._execute_renames_and_refs(rename_plan)
 
     @staticmethod
     def _normalize_manifest_attr(val):
@@ -5817,8 +6881,8 @@ class CompressApp:
 
         self._validate_fallback_acyclic(final_fallback_graph, stage="最终全量验证")
 
-    def _commit_renames_and_refs(self):
-        """提交改名/格式转换图片并更新全书 HTML/CSS/SVG 引用与 OPF 封面元数据（异常交由 Sigil 机制丢弃）"""
+    def _prepare_renames_and_refs(self):
+        """阶段一只读预检：读取仅改名原图字节、校验安全不变式、构建 EPUB 3 属性迁移计划及写入接口能力预检（不修改 self.bk）"""
         # 1. 对于仅改名未重编码的图片，删除前先读出原字节（优先转存唯一临时文件，失败回退内存）
         for item in self.staged_add_delete:
             if item['temp_path'] is None and item['data'] is None:
@@ -5955,6 +7019,56 @@ class CompressApp:
                 "无法更新原地复用条目或未重命名条目的 fallback/overlay/properties 属性，已中止提交。"
             )
 
+        # 预检新建条目的 EPUB 3 属性回写能力（避免先删旧图再在 Step 4c 失败触发半提交）
+        has_set_epub3_attrs = hasattr(self.bk, 'set_manifest_epub3_attributes')
+        has_addbookpath = hasattr(self.bk, 'addbookpath')
+        has_addfile = hasattr(self.bk, 'addfile')
+        is_standard = hasattr(self.bk, 'epub_is_standard') and self.bk.epub_is_standard()
+        default_img_folder = ""
+        if is_standard and hasattr(self.bk, 'group_to_folders'):
+            try:
+                img_folders = self.bk.group_to_folders('Images')
+                if img_folders:
+                    default_img_folder = normalize_bookpath(img_folders[0])
+            except Exception:
+                pass
+
+        addfile_sig_params = set()
+        if has_addfile:
+            try:
+                addfile_sig_params = set(inspect.signature(self.bk.addfile).parameters.keys())
+            except (TypeError, ValueError):
+                pass
+        addbp_sig_params = set()
+        if has_addbookpath:
+            try:
+                addbp_sig_params = set(inspect.signature(self.bk.addbookpath).parameters.keys())
+            except (TypeError, ValueError):
+                pass
+
+        if not has_set_epub3_attrs:
+            for item, props, remapped_fb, remapped_ov in new_item_targets:
+                if not (props or remapped_fb or remapped_ov):
+                    continue
+                item_dir = posixpath.dirname(normalize_bookpath(item['new_bookpath']))
+                use_addfile = has_addfile and (
+                    not has_addbookpath
+                    or (is_standard and bool(default_img_folder) and item_dir == default_img_folder)
+                )
+                sig_params = addfile_sig_params if use_addfile else addbp_sig_params
+                missing = []
+                if props and 'properties' not in sig_params:
+                    missing.append('properties')
+                if remapped_fb and 'fallback' not in sig_params:
+                    missing.append('fallback')
+                if remapped_ov and 'overlay' not in sig_params:
+                    missing.append('overlay')
+                if missing:
+                    raise RuntimeError(
+                        f"EPUB 3 Manifest 属性迁移失败：条目 '{item['new_bookpath']}' 需要保留 {', '.join(missing)}，"
+                        f"但当前 Sigil 写入接口不支持该参数且缺少 set_manifest_epub3_attributes，已中止提交。"
+                    )
+
         for mid, fb_id in expected_fallback_graph.items():
             if fb_id not in valid_manifest_ids or fb_id == mid:
                 raise RuntimeError(
@@ -5982,6 +7096,39 @@ class CompressApp:
 
         self._validate_fallback_acyclic(expected_fallback_graph, stage="提交前预检")
 
+        return {
+            'to_delete_items': to_delete_items,
+            'reuse_item_targets': reuse_item_targets,
+            'new_item_targets': new_item_targets,
+            'unchanged_attr_updates': unchanged_attr_updates,
+            'has_set_epub3_attrs': has_set_epub3_attrs,
+            'has_addbookpath': has_addbookpath,
+            'has_addfile': has_addfile,
+            'is_standard': is_standard,
+            'default_img_folder': default_img_folder,
+            'addfile_sig_params': addfile_sig_params,
+            'addbp_sig_params': addbp_sig_params,
+        }
+
+    def _commit_renames_and_refs(self):
+        """兼容入口：依次执行改名预检与提交"""
+        plan = self._prepare_renames_and_refs()
+        self._execute_renames_and_refs(plan)
+
+    def _execute_renames_and_refs(self, plan):
+        """阶段二：按已通过校验的计划提交改名/格式转换图片并更新全书 HTML/CSS/SVG 引用与 OPF 元数据"""
+        to_delete_items = plan['to_delete_items']
+        reuse_item_targets = plan['reuse_item_targets']
+        new_item_targets = plan['new_item_targets']
+        unchanged_attr_updates = plan['unchanged_attr_updates']
+        has_set_epub3_attrs = plan['has_set_epub3_attrs']
+        has_addbookpath = plan['has_addbookpath']
+        has_addfile = plan['has_addfile']
+        is_standard = plan['is_standard']
+        default_img_folder = plan['default_img_folder']
+        addfile_sig_params = plan['addfile_sig_params']
+        addbp_sig_params = plan['addbp_sig_params']
+
         # 3. 仅删除未被复用的旧文件（保证 deleted 与 added/modified 路径集合完全不相交）
         self.has_modified = True
         for item in to_delete_items:
@@ -6004,7 +7151,6 @@ class CompressApp:
 
         # 4b. 逐个流式添加全新路径的新文件；若支持 set_manifest_epub3_attributes 则延后到 4c 统一写入 fallback/overlay，
         #     否则按 fallback 依赖迭代式拓扑序（目标条目优先于引用方，避免深层链触发 RecursionError）添加。
-        has_set_epub3_attrs = hasattr(self.bk, 'set_manifest_epub3_attributes')
         ordered_new_item_targets = new_item_targets
         if len(new_item_targets) > 1:
             new_id_to_entry = {entry[0]['new_id']: entry for entry in new_item_targets}
@@ -6029,16 +7175,6 @@ class CompressApp:
                         stack.append((fb_dep, False))
             ordered_new_item_targets = topo_ordered
 
-        is_standard = hasattr(self.bk, 'epub_is_standard') and self.bk.epub_is_standard()
-        default_img_folder = ""
-        if is_standard and hasattr(self.bk, 'group_to_folders'):
-            try:
-                img_folders = self.bk.group_to_folders('Images')
-                if img_folders:
-                    default_img_folder = normalize_bookpath(img_folders[0])
-            except Exception:
-                pass
-
         for item, props, remapped_fb, remapped_ov in ordered_new_item_targets:
             data = self._read_staged_bytes(item)
             if not data:
@@ -6048,8 +7184,7 @@ class CompressApp:
             new_id = item['new_id']
             item_dir = posixpath.dirname(normalize_bookpath(item['new_bookpath']))
 
-            has_addbookpath = hasattr(self.bk, 'addbookpath')
-            use_addfile = hasattr(self.bk, 'addfile') and (
+            use_addfile = has_addfile and (
                 not has_addbookpath
                 or (
                     is_standard
@@ -6062,31 +7197,23 @@ class CompressApp:
             defer_relational_attrs = has_set_epub3_attrs and bool(remapped_fb or remapped_ov)
             if use_addfile:
                 addfile_kwargs = {'mime': mime_type} if mime_type else {}
-                try:
-                    sig_params = inspect.signature(self.bk.addfile).parameters
-                    if props and 'properties' in sig_params:
-                        addfile_kwargs['properties'] = props
-                    if not defer_relational_attrs:
-                        if remapped_fb and 'fallback' in sig_params:
-                            addfile_kwargs['fallback'] = remapped_fb
-                        if remapped_ov and 'overlay' in sig_params:
-                            addfile_kwargs['overlay'] = remapped_ov
-                except (TypeError, ValueError):
-                    pass
+                if props and 'properties' in addfile_sig_params:
+                    addfile_kwargs['properties'] = props
+                if not defer_relational_attrs:
+                    if remapped_fb and 'fallback' in addfile_sig_params:
+                        addfile_kwargs['fallback'] = remapped_fb
+                    if remapped_ov and 'overlay' in addfile_sig_params:
+                        addfile_kwargs['overlay'] = remapped_ov
                 self.bk.addfile(new_id, item['new_basename'], data, **addfile_kwargs)
             else:
                 addbp_kwargs = {'mime': mime_type} if mime_type else {}
-                try:
-                    sig_params = inspect.signature(self.bk.addbookpath).parameters
-                    if props and 'properties' in sig_params:
-                        addbp_kwargs['properties'] = props
-                    if not defer_relational_attrs:
-                        if remapped_fb and 'fallback' in sig_params:
-                            addbp_kwargs['fallback'] = remapped_fb
-                        if remapped_ov and 'overlay' in sig_params:
-                            addbp_kwargs['overlay'] = remapped_ov
-                except (TypeError, ValueError):
-                    pass
+                if props and 'properties' in addbp_sig_params:
+                    addbp_kwargs['properties'] = props
+                if not defer_relational_attrs:
+                    if remapped_fb and 'fallback' in addbp_sig_params:
+                        addbp_kwargs['fallback'] = remapped_fb
+                    if remapped_ov and 'overlay' in addbp_sig_params:
+                        addbp_kwargs['overlay'] = remapped_ov
 
                 self.bk.addbookpath(new_id, item['new_bookpath'], data, **addbp_kwargs)
 
@@ -6217,7 +7344,7 @@ class CompressApp:
             return ', '.join(new_candidates)
 
         def _rewrite_tag_refs(tag_text, current_file_href):
-            is_ref_tag = bool(_RE_REF_TAG.match(tag_text))
+            is_ref_tag = bool(_RE_REF_TAG_NAME.match(tag_text))
 
             def _attr_transform(attr_name, attr_val, _quote_ch):
                 if not attr_val:
@@ -6283,14 +7410,23 @@ class CompressApp:
                         return m.group(0)
                     tag = m.group(0)
                     attrs = {k.lower(): v for k, v, _, _, _ in iter_tag_attributes(tag)}
-                    if attrs.get('name', '').strip().lower() != 'cover':
+                    is_cover_meta = (attrs.get('name', '').strip().lower() == 'cover')
+                    has_refines = ('refines' in attrs)
+                    if not is_cover_meta and not has_refines:
                         return tag
 
                     def _meta_attr_transform(attr_name, attr_val, _quote_ch):
-                        if attr_name.lower() == 'content':
+                        low = attr_name.lower()
+                        if is_cover_meta and low == 'content':
                             stripped_val = attr_val.strip()
                             if stripped_val in self.staged_id_map:
                                 return self.staged_id_map[stripped_val]
+                        if low == 'refines':
+                            stripped_val = attr_val.strip()
+                            if stripped_val.startswith('#'):
+                                ref_id = stripped_val[1:]
+                                if ref_id in self.staged_id_map:
+                                    return f"#{self.staged_id_map[ref_id]}"
                         return attr_val
 
                     return rewrite_tag_attributes(tag, _meta_attr_transform)
@@ -6304,6 +7440,64 @@ class CompressApp:
                 if new_metadata != metadata:
                     self.bk.setmetadataxml(new_metadata)
 
+        # 同步更新 EPUB 2 OPF <guide> 中直接指向已改名/转格式图片的 href（例如未保护封面被转格式时）
+        if self.staged_href_map and hasattr(self.bk, 'setguide') and (hasattr(self.bk, 'getguide') or hasattr(self.bk, 'guide_iter')):
+            try:
+                guide_entries = list(self.bk.getguide()) if hasattr(self.bk, 'getguide') else list(self.bk.guide_iter())
+            except Exception:
+                guide_entries = []
+            if guide_entries:
+                new_guide = []
+                guide_changed = False
+                for entry in guide_entries:
+                    if not entry or len(entry) < 3:
+                        continue
+                    gtype, gtitle, ghref = entry[0], entry[1], entry[2]
+                    updated_ghref = ghref
+                    if ghref:
+                        clean_ghref, gsuffix = split_url_suffix(ghref)
+                        norm_ghref = normalize_manifest_href(clean_ghref)
+                        mapped_ghref = _lookup_href(norm_ghref) if norm_ghref else None
+                        if mapped_ghref and mapped_ghref != norm_ghref:
+                            updated_ghref = mapped_ghref + gsuffix
+                            guide_changed = True
+                    new_guide.append((gtype, gtitle, updated_ghref))
+                if guide_changed:
+                    self.bk.setguide(new_guide)
+
+        # 同步更新 OPF <spine> 中直接引用被替换图片 ID 的罕见固定版式条目，防止产生悬空 idref
+        changed_ids = {k: v for k, v in self.staged_id_map.items() if k != v}
+        if changed_ids:
+            if hasattr(self.bk, 'getspine_epub3') and hasattr(self.bk, 'setspine_epub3'):
+                spine_entries = list(self.bk.getspine_epub3())
+                new_spine = []
+                spine_changed = False
+                for entry in spine_entries:
+                    if not entry or len(entry) < 3:
+                        continue
+                    sid, slinear, sprops = entry[0], entry[1], entry[2]
+                    if sid in changed_ids:
+                        sid = changed_ids[sid]
+                        spine_changed = True
+                    new_spine.append((sid, slinear, sprops))
+                if spine_changed:
+                    self.bk.setspine_epub3(new_spine)
+            elif hasattr(self.bk, 'getspine') and hasattr(self.bk, 'setspine'):
+                spine_entries = list(self.bk.getspine())
+                new_spine = []
+                spine_changed = False
+                for entry in spine_entries:
+                    if not entry or len(entry) < 2:
+                        continue
+                    sid = entry[0]
+                    slinear = entry[1]
+                    if sid in changed_ids:
+                        sid = changed_ids[sid]
+                        spine_changed = True
+                    new_spine.append((sid, slinear))
+                if spine_changed:
+                    self.bk.setspine(new_spine)
+
     def _show_error_summary(self):
         if not self.error_details or self._is_cancelled:
             return
@@ -6311,8 +7505,10 @@ class CompressApp:
         err_win = tk.Toplevel(self.root)
         err_win.title("⚠️ 插件处理异常汇总")
         err_win.configure(background=self.theme['bg'])
-        err_win.geometry("680x440")
-        err_win.minsize(550, 320)
+        err_w = self._sc(680)
+        err_h = self._sc(440)
+        err_win.geometry(f"{err_w}x{err_h}")
+        err_win.minsize(self._sc(550), self._sc(320))
         err_win.transient(self.root)
         err_win.grab_set()
 
@@ -6351,9 +7547,14 @@ class CompressApp:
         err_win.bind('<Escape>', lambda e: err_win.destroy())
 
         err_win.update_idletasks()
-        win_x = self.root.winfo_x() + (self.root.winfo_width() - 680) // 2
-        win_y = self.root.winfo_y() + (self.root.winfo_height() - 440) // 2
+        win_x = self.root.winfo_x() + (self.root.winfo_width() - err_w) // 2
+        win_y = self.root.winfo_y() + (self.root.winfo_height() - err_h) // 2
         err_win.geometry(f"+{max(0, win_x)}+{max(0, win_y)}")
+        try:
+            if err_win.winfo_exists():
+                self.root.wait_window(err_win)
+        except Exception:
+            pass
 
 
 def run(bk):
@@ -6417,6 +7618,7 @@ def run(bk):
         err_root.destroy()
         return -1
 
+    root = None
     try:
         root = tk.Tk()
         app = CompressApp(root, bk)
@@ -6425,6 +7627,11 @@ def run(bk):
         return -1 if (app.fatal_error or app.discard_changes) else 0
     except Exception:
         print(traceback.format_exc())
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
         return -1
 
 
